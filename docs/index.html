@@ -176,10 +176,11 @@ EOF</code></pre></li>
 <div class="tbl"><table>
 <thead><tr><th>Model (reflect, 237 questions)</th><th>Accuracy</th><th>Facts covered</th><th>Verdict</th></tr></thead>
 <tbody>
-<tr><td>gpt-6.1-sol (baseline)</td><td>0.717</td><td>0.714</td><td>—</td></tr>
-<tr><td>gpt-6.1-sol via OpenRouter</td><td>0.734</td><td>0.714</td><td>tie: hosting changes nothing</td></tr>
-<tr><td>MiniMax-M3.1-Flash via OpenRouter</td><td>0.705</td><td>0.766</td><td>tie on accuracy; facts covered significantly better</td></tr>
-<tr><td>MiniMax-M3</td><td>0.650</td><td>0.681</td><td>accuracy significantly worse</td></tr>
+<tr><td>gpt-6.1-sol (baseline)</td><td>0.869</td><td>0.714</td><td>—</td></tr>
+<tr><td>gpt-6.1-sol via OpenRouter</td><td>0.886</td><td>0.714</td><td>tie: hosting changes nothing</td></tr>
+<tr><td>MiniMax-M3.1-Flash via OpenRouter</td><td>0.844</td><td>0.766</td><td>tie on accuracy; facts covered significantly better</td></tr>
+<tr><td>MiniMax-M3.1-Flash (MiniMax subscription)</td><td>0.806</td><td>0.697</td><td>accuracy significantly worse</td></tr>
+<tr><td>MiniMax-M3</td><td>0.789</td><td>0.681</td><td>accuracy significantly worse</td></tr>
 </tbody></table></div>
 
 <h2 id="cost">Time and cost</h2>

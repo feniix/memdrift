@@ -592,7 +592,7 @@ Output is `score-v1/stage-labels-v2/noise.{json,md}`; the build steps are `score
 | observations.attribution_precision | 156 | 0.943 | 0.932 | 0.017 |
 | observations.outdated_claims | 156 | 0.007 | 0.008 | 0.005 |
 | recall.nugget_recall (observations) | 156 | 0.751 | 0.746 | 0.036 |
-| answer.strict accuracy | 237 questions | 0.747 | 0.717 | 0.064 |
+| answer.strict accuracy | 237 questions | 0.890 | 0.869 | 0.057 |
 | answer.nugget_recall | 187 | 0.717 | 0.714 | 0.051 |
 | answer.grounded_precision | 221 | 0.846 | 0.846 | 0.034 |
 | page.claim_precision | 30 pages | 0.816 | 0.837 | 0.031 |
@@ -603,8 +603,12 @@ on in_mission, a 0.4-point difference.
 **Reading:**
 - Facts, observations and pages are stable between runs, so a 2–4 point change there is
   detectable.
-- Answers are the noisiest: strict accuracy moved 3 points between identical configurations, and a
+- Answers are the noisiest: strict accuracy moved 2 points between identical configurations, and a
   challenger needs about a 6-point difference to be detected.
+- *Corrected 2026-12-10:* accuracy first counted only answers graded "correct", so a correct decline
+  on an unanswerable question (graded not_attempted, as the rubric allows) scored 0. Accuracy was
+  0.747 vs 0.717 (detectable 0.064) before the fix. not_attempted is now the false-abstention rate on
+  the 187 answerable questions (0.021 in both runs, detectable 0.030).
 - strict equals relaxed accuracy: no answer was graded correct-but-outdated.
 - The detectable effects assume a challenger's paired differences are as noisy as two baseline
   runs. A different model adds its own variance (§10: SD 0.18–0.28 between models), so read these

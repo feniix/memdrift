@@ -47,12 +47,15 @@ def recall_measures(labels: list[dict]) -> dict:
     return {"nugget_recall": sum(CREDIT.get(x["present"], 0.0) for x in ls) / len(ls) if ls else None}
 
 
-def answer_measures(a: dict) -> dict:
+def answer_measures(a: dict, unanswerable: bool = False) -> dict:
+    """For an unanswerable question, declining is the right answer (the rubric's rule), and
+    not_attempted, the false-abstention rate, is undefined."""
     ns = [v for v in (a.get("nuggets") or {}).values() if v]
     cl = a.get("claims", [])
-    correct = a.get("grade") == "correct"
+    declined = a.get("grade") == "not_attempted"
+    correct = a.get("grade") == "correct" or (unanswerable and declined)
     return {"relaxed": float(correct), "strict": float(correct and a.get("outdated") != "yes"),
-            "not_attempted": float(a.get("grade") == "not_attempted"),
+            "not_attempted": None if unanswerable else float(declined),
             "nugget_recall": sum(CREDIT.get(v, 0.0) for v in ns) / len(ns) if ns else None,
             "grounded_precision": _rate(cl, lambda c: c["support"] == "supported")}
 

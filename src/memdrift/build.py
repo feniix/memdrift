@@ -1114,7 +1114,8 @@ def unit_measures(ctx: Ctx, name: str | None = None) -> dict:
             put(run, "recall", safe_doc[f.stem][1], measures.recall_measures(load(f)["labels"]))
         for f in (lab / run / "answer").glob("*.json"):
             a = load(f)["labels"]
-            put(run, "answer", a["id"], measures.answer_measures(a))
+            q = I["questions"].get(a["id"], {})
+            put(run, "answer", a["id"], measures.answer_measures(a, unanswerable=q.get("type") == "unanswerable"))
         for f in (lab / run / "page").glob("*.json"):
             put(run, "page", f.stem, measures.page_measures(load(f)["labels"]))
     return per

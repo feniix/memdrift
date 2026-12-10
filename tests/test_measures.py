@@ -35,6 +35,22 @@ def test_answer_strict_accuracy_fails_an_outdated_correct_answer():
     assert m["relaxed"] == 1 and m["strict"] == 0 and m["nugget_recall"] == 0.5 and m["grounded_precision"] == 0.5
 
 
+def test_answer_declining_an_unanswerable_question_is_correct():
+    m = answer_measures({"grade": "not_attempted", "outdated": "no", "nuggets": {}, "claims": []}, unanswerable=True)
+    assert m["relaxed"] == 1 and m["strict"] == 1
+
+
+def test_answer_declining_counts_as_false_abstention_only_on_answerable_questions():
+    declined = {"grade": "not_attempted", "outdated": "no", "nuggets": {}, "claims": []}
+    assert answer_measures(declined)["not_attempted"] == 1 and answer_measures(declined)["relaxed"] == 0
+    assert answer_measures(declined, unanswerable=True)["not_attempted"] is None
+
+
+def test_answer_inventing_an_answer_to_an_unanswerable_question_is_wrong():
+    m = answer_measures({"grade": "incorrect", "outdated": "no", "nuggets": {}, "claims": []}, unanswerable=True)
+    assert m["relaxed"] == 0 and m["strict"] == 0
+
+
 def test_noise_floor_pairs_units_present_in_both_runs():
     r = noise_floor({"a": 0.5, "b": 0.7, "c": 0.2}, {"a": 0.6, "b": 0.7, "d": 0.9})
     assert r["n"] == 2 and abs(r["mean_diff"] - 0.05) < 1e-9 and r["sd_diff"] > 0

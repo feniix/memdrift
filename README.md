@@ -104,10 +104,11 @@ Reflect-only, 237 questions, paired against gpt-6.1-sol, Claude-judged:
 
 | Model | Accuracy | Facts covered | Verdict |
 |---|---|---|---|
-| gpt-6.1-sol (baseline) | 0.717 | 0.714 | — |
-| gpt-6.1-sol via OpenRouter | 0.734 | 0.714 | tie (host check) |
-| MiniMax-M3.1-Flash via OpenRouter | 0.705 | 0.766 | tie; facts covered significantly better |
-| MiniMax-M3 | 0.650 | 0.681 | accuracy significantly worse |
+| gpt-6.1-sol (baseline) | 0.869 | 0.714 | — |
+| gpt-6.1-sol via OpenRouter | 0.886 | 0.714 | tie (host check) |
+| MiniMax-M3.1-Flash via OpenRouter | 0.844 | 0.766 | tie; facts covered significantly better |
+| MiniMax-M3.1-Flash (MiniMax subscription) | 0.806 | 0.697 | accuracy significantly worse |
+| MiniMax-M3 | 0.789 | 0.681 | accuracy significantly worse |
 
 ## License
 
