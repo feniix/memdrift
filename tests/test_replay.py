@@ -1,0 +1,161 @@
+"""Seam: replaying a corpus into a bench bank (DESIGN.md §9), against a fake bench."""
+
+import json
+
+from memdrift.replay import Replay, retain_items, wait_idle
+
+DOCS = [
+    {"bank": "coding-agent::x", "id": "conversation:b", "date": "2026-11-02T10:00:00+00:00", "text": "second",
+     "context": "coding agent session", "strategy": "conversation", "metadata": {"ref_id": "conversation:b"},
+     "tags": ["source:chat"], "observation_scopes": "shared"},
+    {"bank": "coding-agent::x", "id": "gitlog:x", "date": "2026-11-01T10:00:00+00:00", "text": "first",
+     "context": "git history", "strategy": "", "metadata": {}, "tags": [], "observation_scopes": ""},
+]
+
+
+def test_retain_items_are_in_date_order_with_original_fields():
+    items = retain_items(DOCS)
+    assert [i["document_id"] for i in items] == ["gitlog:x", "conversation:b"]
+    b = items[1]
+    assert b == {"content": "second", "context": "coding agent session", "timestamp": "2026-11-02T10:00:00+00:00",
+                 "metadata": {"ref_id": "conversation:b"}, "document_id": "conversation:b", "tags": ["source:chat"],
+                 "observation_scopes": "shared", "strategy": "conversation"}
+    assert "strategy" not in items[0] and "tags" not in items[0]  # empty fields are left to the bank's defaults
+
+
+class FakeBench:
+    def __init__(self):
+        self.calls, self.docs, self.idle_after = [], set(), 0
+
+    def create_bank(self, bank, config):
+        self.calls.append(("create", bank, config.get("enable_auto_consolidation")))
+
+    def documents(self, bank):
+        return set(self.docs)
+
+    def retain(self, bank, item):
+        self.calls.append(("retain", item["document_id"]))
+        self.docs.add(item["document_id"])
+        return {"usage": {"input_tokens": 1}}
+
+    def consolidate(self, bank):
+        self.calls.append(("consolidate", bank))
+
+    def stats(self, bank):
+        return {"total_observations": 3, "pending_consolidation": 0}
+
+    def busy(self, bank):
+        return []
+
+    def export_bank(self, bank, path):
+        self.calls.append(("export", bank, path.name))
+        path.write_text("zip")
+
+    def import_bank(self, path, bank):
+        self.calls.append(("import", path.name, bank))
+
+    def create_page(self, bank, page):
+        self.calls.append(("page", page["name"]))
+        return "mm-" + page["name"]
+
+    def page(self, bank, mid):
+        return {"content": "page text", "last_refreshed_at": "now"}
+
+    def refresh_page(self, bank, mid):
+        self.calls.append(("refresh", mid))
+
+    def reflect(self, bank, query, budget):
+        self.calls.append(("reflect", query))
+        return {"text": "answer", "based_on": {"memories": [{"type": "observation"}]}}
+
+
+def run(tmp_path, bench, **kw):
+    r = Replay(bench, tmp_path / "out", sleep=lambda s: None, **kw)
+    r.run_bank("coding-agent::x", "v1r1::x", DOCS, config={"enable_auto_consolidation": True},
+               pages=[{"name": "Core concepts", "source_query": "q?", "tags": [], "trigger": {}}],
+               questions=[{"id": "q1", "kind": "gold", "type": "identifier", "question": "Which commit?"}])
+    return r
+
+
+def test_stages_run_in_order_with_snapshots_and_auto_consolidation_off(tmp_path):
+    bench = FakeBench()
+    run(tmp_path, bench)
+    kinds = [c[0] for c in bench.calls]
+    assert kinds == ["create", "retain", "retain", "export", "consolidate", "export", "page", "reflect"]
+    assert bench.calls[0] == ("create", "v1r1::x", False)
+    assert [c[2] for c in bench.calls if c[0] == "export"] == ["x-retained.zip", "x-consolidated.zip"]
+    out = tmp_path / "out"
+    assert json.loads((out / "retain-x.json").read_text())["docs"][0]["document_id"] == "gitlog:x"
+    assert json.loads((out / "pages-x.json").read_text())["pages"][0]["content"] == "page text"
+    qa = json.loads((out / "reflect-x.json").read_text())["answers"][0]
+    assert qa["id"] == "q1" and qa["answer"] == "answer" and qa["source_types"] == ["observation"]
+
+
+def test_a_rerun_resumes_and_skips_finished_stages(tmp_path):
+    bench = FakeBench()
+    run(tmp_path, bench)
+    bench.calls.clear()
+    run(tmp_path, bench)
+    assert bench.calls == []  # every stage's output exists: nothing is redone
+
+
+def test_an_interrupted_retain_continues_after_the_last_document(tmp_path):
+    bench = FakeBench()
+    bench.docs.add("gitlog:x")  # retained before the interruption
+    run(tmp_path, bench)
+    assert [c[1] for c in bench.calls if c[0] == "retain"] == ["conversation:b"]
+
+
+def test_wait_idle_needs_quiet_polls_in_a_row():
+    seq = iter([["consolidation"], [], ["consolidation"], [], []])
+    polls = []
+
+    class B:
+        def stats(self, bank):
+            return {"pending_consolidation": 0}
+
+        def busy(self, bank):
+            polls.append(1)
+            return next(seq)
+
+    wait_idle(B(), "b", sleep=lambda s: None, quiet_polls=2)
+    assert len(polls) == 5
+
+
+def test_a_rerun_of_reflect_retries_only_the_answers_that_failed(tmp_path):
+    class Flaky(FakeBench):
+        fail = {"Q2?"}
+
+        def reflect(self, bank, query, budget):
+            if query in self.fail:
+                raise RuntimeError("429 rate limited")
+            return super().reflect(bank, query, budget)
+
+    bench = Flaky()
+    r = Replay(bench, tmp_path / "out", sleep=lambda s: None)
+    qs = [{"id": f"q{i}", "question": f"Q{i}?"} for i in (1, 2, 3)]
+    r.reflect("b", qs, "reflect-b.json")
+    assert [a["error"] for a in json.loads((tmp_path / "out" / "reflect-b.json").read_text())["answers"]] == [None, "429 rate limited", None]
+    bench.fail, bench.calls = set(), []
+    r.reflect("b", qs, "reflect-b.json")
+    assert bench.calls == [("reflect", "Q2?")]
+    ans = json.loads((tmp_path / "out" / "reflect-b.json").read_text())["answers"]
+    assert [a["id"] for a in ans] == ["q1", "q2", "q3"] and all(a["error"] is None for a in ans)
+
+
+def test_reflect_keeps_the_answers_given_before_an_interruption(tmp_path):
+    class Dies(FakeBench):
+        def reflect(self, bank, query, budget):
+            if query == "Q3?":
+                raise KeyboardInterrupt  # the run is stopped mid-bank
+            return super().reflect(bank, query, budget)
+
+    r = Replay(Dies(), tmp_path / "out", sleep=lambda s: None)
+    qs = [{"id": f"q{i}", "question": f"Q{i}?"} for i in (1, 2, 3)]
+    try:
+        r.reflect("b", qs, "reflect-b.json")
+    except KeyboardInterrupt:
+        pass
+    bench = FakeBench()
+    Replay(bench, tmp_path / "out", sleep=lambda s: None).reflect("b", qs, "reflect-b.json")
+    assert bench.calls == [("reflect", "Q3?")]

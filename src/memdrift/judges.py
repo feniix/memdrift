@@ -1,0 +1,216 @@
+"""Judge clients: Gemini (main judge, Gemini API) and Claude (audit judge, headless `claude -p`).
+
+Both return the same record: {"json": <schema-valid answer>, "usage": ..., "model_version": ...,
+"cached": bool}. Every call goes through the cache (resumable runs) and the ledger (cost cap).
+Neither client ever logs or returns the API key.
+
+The Claude judge runs the CLI on the maintainer's subscription, isolated so that judging never
+becomes memory: hooks are disabled (the Hindsight plugin would otherwise retain the judge's
+session, bank content included, into a coding-agent bank), no tools, no MCP servers, no
+session persistence, and a neutral working directory so no CLAUDE.md is picked up.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Callable
+
+from .budget import Ledger, gemini_cost
+from .cache import Cache, digest
+
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+RETRY_HTTP = (429, 500, 502, 503, 504)
+
+
+class JudgeError(RuntimeError):
+    pass
+
+
+def to_gemini_schema(schema: dict) -> dict:
+    """Standard JSON Schema (as used by `claude --json-schema`) -> Gemini responseSchema.
+
+    Rubric schemas are written once in standard form. Gemini wants upper-case type names and
+    accepts only string enums (an integer enum returned HTTP 400 in the 1.3.1 run), so integer
+    enums are rejected here rather than at call time.
+    """
+    out: dict = {}
+    for k, v in schema.items():
+        if k == "type":
+            out["type"] = v.upper()
+        elif k == "properties":
+            out["properties"] = {name: to_gemini_schema(sub) for name, sub in v.items()}
+        elif k == "items":
+            out["items"] = to_gemini_schema(v)
+        elif k == "enum":
+            if not all(isinstance(e, str) for e in v):
+                raise ValueError("Gemini accepts only string enums")
+            out["enum"] = v
+        elif k in ("required", "description", "minItems", "maxItems", "propertyOrdering"):
+            out[k] = v
+        elif k in ("additionalProperties", "$schema", "title"):
+            continue
+        else:
+            raise ValueError(f"unsupported schema keyword for Gemini: {k}")
+    return out
+
+
+def _http_post(url: str, body: dict, headers: dict, timeout: float) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+class GeminiJudge:
+    name = "gemini"
+
+    def __init__(self, cache: Cache, ledger: Ledger, model: str = "gemini-4-neon", level: str = "medium", temperature: float = 0.0,
+                 expected_usd: float = 0.10, tries: int = 6, timeout: float = 600,
+                 post: Callable[[str, dict, dict, float], dict] = _http_post, sleep: Callable[[float], None] = time.sleep):
+        self.cache, self.ledger = cache, ledger
+        self.model, self.level, self.temperature = model, level, temperature
+        self.expected_usd, self.tries, self.timeout = expected_usd, tries, timeout
+        self.post, self.sleep = post, sleep
+
+    def key(self, prompt: str, schema: dict, rubric: str) -> str:
+        k = {"judge": self.name, "model": self.model, "level": self.level, "rubric": rubric, "prompt": prompt, "schema": schema}
+        if self.temperature != 0.0:  # left out at the default so phase 0 cache entries still match
+            k["temperature"] = self.temperature
+        return digest(k)
+
+    def call(self, prompt: str, schema: dict, rubric: str, label: str = "") -> dict:
+        key = self.key(prompt, schema, rubric)
+        hit = self.cache.get(key)
+        if hit is not None:
+            return {**hit, "cached": True}
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": to_gemini_schema(schema),
+                "temperature": self.temperature,
+                "thinkingConfig": {"thinkingLevel": self.level},
+            },
+        }
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            raise JudgeError("GEMINI_API_KEY is not set")
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        url = GEMINI_URL.format(model=self.model)
+        last = None
+        for attempt in range(self.tries):
+            held = self.ledger.reserve(self.expected_usd)  # every attempt may be billed
+            try:
+                try:
+                    with _slots("gemini", 12):
+                        r = self.post(url, body, headers, self.timeout)
+                    usage = r.get("usageMetadata", {})
+                    # A response that fails to parse was still billed.
+                    self.ledger.record_gemini(self.model, usage, label)
+                finally:
+                    self.ledger.release(held)
+                parts = r["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                rec = {"json": json.loads(text), "usage": usage, "model_version": r.get("modelVersion"),
+                       "cost_usd": gemini_cost(self.model, usage)}
+                self.cache.put(key, rec)
+                return {**rec, "cached": False}
+            except urllib.error.HTTPError as e:
+                last = f"HTTP {e.code}: {e.read()[:300]!r}"
+                if e.code not in RETRY_HTTP:
+                    break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError) as e:
+                last = f"{type(e).__name__}: {e}"
+            if attempt < self.tries - 1:
+                self.sleep(2 ** attempt * 3)
+        raise JudgeError(f"gemini failed after {self.tries} tries: {last}")
+
+
+def _run_cli(args: list[str], stdin: str, env: dict, cwd: str, timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.run(args, input=stdin, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
+
+
+_SLOTS: dict[tuple[str, int], threading.BoundedSemaphore] = {}
+_SLOTS_LOCK = threading.Lock()
+
+
+def _slots(kind: str, default: int) -> threading.BoundedSemaphore:
+    """Process-wide limit on calls of one kind in flight (HSCORE_<KIND>_CONCURRENCY overrides)."""
+    n = int(os.environ.get(f"HSCORE_{kind.upper()}_CONCURRENCY", default))
+    with _SLOTS_LOCK:
+        return _SLOTS.setdefault((kind, n), threading.BoundedSemaphore(n))
+
+
+class ClaudeJudge:
+    name = "claude"
+
+    def __init__(self, cache: Cache, ledger: Ledger, model: str = "opus", tries: int = 3, timeout: float = 900,
+                 run: Callable[..., subprocess.CompletedProcess] = _run_cli, sleep: Callable[[float], None] = time.sleep):
+        self.cache, self.ledger = cache, ledger
+        self.model, self.tries, self.timeout = model, tries, timeout
+        self.run, self.sleep = run, sleep
+        self.workdir = tempfile.mkdtemp(prefix="memdrift-claude-")
+
+    def key(self, prompt: str, schema: dict, rubric: str) -> str:
+        return digest({"judge": self.name, "model": self.model, "rubric": rubric, "prompt": prompt, "schema": schema})
+
+    def args(self, schema: dict) -> list[str]:
+        return [
+            "claude", "-p",
+            "--model", self.model,
+            "--output-format", "json",
+            "--json-schema", json.dumps(schema),
+            "--tools", "",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--settings", json.dumps({"disableAllHooks": True}),
+        ]
+
+    def env(self) -> dict:
+        env = dict(os.environ)
+        # Belt and braces next to disableAllHooks: the Hindsight plugin also honours this.
+        env["HINDSIGHT_DISABLED"] = "true"
+        return env
+
+    def call(self, prompt: str, schema: dict, rubric: str, label: str = "") -> dict:
+        key = self.key(prompt, schema, rubric)
+        hit = self.cache.get(key)
+        if hit is not None:
+            return {**hit, "cached": True}
+        last = None
+        for attempt in range(self.tries):
+            try:
+                with _slots("claude", 3):  # each call is an Opus session on the maintainer's subscription
+                    proc = self.run(self.args(schema), prompt, self.env(), self.workdir, self.timeout)
+            except subprocess.TimeoutExpired:
+                last = "timeout"
+            else:
+                if proc.returncode != 0:
+                    last = f"exit {proc.returncode}: {proc.stderr[-300:]}"
+                else:
+                    try:
+                        out = json.loads(proc.stdout)
+                        answer = out.get("structured_output")
+                        if answer is None:
+                            answer = json.loads(out["result"])
+                    except (json.JSONDecodeError, KeyError, TypeError) as e:
+                        last = f"unparseable output ({type(e).__name__})"
+                    else:
+                        if out.get("is_error"):
+                            last = f"error result: {str(out.get('result'))[:300]}"
+                        else:
+                            equiv = float(out.get("total_cost_usd") or 0.0)
+                            self.ledger.record_claude(self.model, equiv, label)
+                            rec = {"json": answer, "usage": out.get("usage", {}), "model_version": self.model,
+                                   "equiv_usd": equiv}
+                            self.cache.put(key, rec)
+                            return {**rec, "cached": False}
+            if attempt < self.tries - 1:
+                self.sleep(2 ** attempt * 5)
+        raise JudgeError(f"claude failed after {self.tries} tries: {last}")

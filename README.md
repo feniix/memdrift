@@ -1,0 +1,111 @@
+# memdrift
+
+Measures how well a [Hindsight](https://github.com/vectorize-io/hindsight) memory server keeps up
+with your projects, and whether a configuration change (a model, a provider, a reranker, a
+setting) makes it better or worse.
+
+Most memory benchmarks ask about facts that never change. memdrift is built from **real change
+histories** (a ticket opened then closed, a cap changed from 300 to 100, a model swapped), so it
+also catches the failures that matter for coding agents: memory that keeps asserting an outdated
+state, misses a change, or merges two states into one.
+
+## How it works
+
+1. **Corpus.** It samples documents from your own Hindsight banks, mines the subjects whose state
+   changes across them, and writes a reference (gold facts, questions with answer nuggets, and
+   probe documents that change a known state). LLM drafters write, a second model reviews, and a
+   small human spot check calibrates the judges.
+2. **Baseline.** It replays the corpus in date order into a throwaway Hindsight container, twice,
+   and archives every stage: facts after retain, observations after consolidation, answers from
+   reflect, and knowledge pages.
+3. **Scoring.** An LLM judge labels every unit with a frozen rubric. Two baseline runs give the
+   **noise floor**, the smallest difference the benchmark can detect.
+4. **Challengers.** A challenger is one config file. `challenge.sh NAME` runs it against the
+   archived baseline (reflect-only on a copy of the baseline's banks, or a full replay) and writes
+   a paired comparison: permutation test, Holm correction, with the noise floor next to each
+   measure.
+
+The design is in [DESIGN.md](DESIGN.md), the terms in [GLOSSARY.md](GLOSSARY.md), and the reason
+for the archived baseline in [ADR 0001](docs/adr/0001-archived-baseline-isolated-stages.md).
+
+## Requirements
+
+- Docker, [uv](https://docs.astral.sh/uv/), Python 3.12+
+- A Hindsight server with the banks you want to sample (the **source**, read-only)
+- Judges: the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`) and, optionally, a
+  Gemini API key (`GEMINI_API_KEY`) for the corpus reference and a second judge
+- An LLM provider for the bench's Hindsight (any OpenAI-compatible endpoint, or a Codex login
+  through `bench/codex_proxy.py`)
+
+## Quickstart
+
+```bash
+export MEMDRIFT_HOME=~/.local/state/memdrift      # every output goes here, never in the repo
+mkdir -p $MEMDRIFT_HOME
+cp bench/base.env.example $MEMDRIFT_HOME/base.env  # then edit the provider and model
+printf 'banks = ["coding-agent::my-app", "coding-agent::dotfiles"]\n' > $MEMDRIFT_HOME/config.toml
+export MEMDRIFT_SOURCE_URL=http://localhost:8888   # the source Hindsight server
+
+uv run pytest -q                                   # the library's tests
+uv run python -m memdrift.build --help             # the corpus and scoring steps, in order
+./replay.sh run1 && ./replay.sh run2               # two baseline replays (hours, not minutes)
+uv run python -m memdrift.build score              # judge both runs
+uv run python -m memdrift.build noise              # noise floor
+```
+
+Then test a configuration:
+
+```bash
+cat > challengers/my-model.conf <<'EOF'
+MODE=reflect
+MODEL=my-model
+PROVIDER=openrouter
+BASE_URL=https://openrouter.ai/api/v1
+API_KEY_VAR=OPENROUTER_API_KEY
+EOF
+./challenge.sh my-model    # -> $MEMDRIFT_HOME/score/challengers/my-model/score/<rubric>/compare.md
+```
+
+`challengers/` has working examples (MiniMax, OpenRouter, extra request body for thinking modes).
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MEMDRIFT_HOME` | `~/.local/state/memdrift` | All outputs, `base.env`, `config.toml` |
+| `MEMDRIFT_BANKS` | `banks` in `config.toml` | Source banks, comma-separated |
+| `MEMDRIFT_SOURCE_URL` | `http://localhost:8888` | Source Hindsight server |
+| `HINDSIGHT_IMAGE` | `ghcr.io/vectorize-io/hindsight:1.3.1` | Bench server image |
+| `BASELINE_MODEL` | `gpt-6.1-sol` | Model for the baseline replays |
+| `CODEX_AUTH` | `$MEMDRIFT_HOME/codex-auth` if present | Codex login for the `openai-codex` provider |
+
+The bench runs as the container `hindsight-bench` on `127.0.0.1:18888`, with one Docker volume per
+run, and never touches any other container.
+
+## Modules
+
+| Module | What it does |
+|---|---|
+| `build.py` | The pipeline: corpus, replay, labelling, scoring, noise floor, challengers. |
+| `replay.py` | Date-ordered replay into the bench, with snapshots per stage; resumes and saves after every answer. |
+| `judges.py` | `GeminiJudge` (Gemini API) and `ClaudeJudge` (headless `claude -p` with hooks, tools, MCP servers and session persistence disabled, so judging never becomes memory). |
+| `labels.py` | The rubric and per-stage labelling. |
+| `measures.py` | Per-unit measures and the paired challenger comparison. |
+| `stats.py` | Wilson and Beta intervals, sign and paired permutation tests, cluster bootstrap, TOST, Holm, κ and π, prediction-powered mean. |
+| `budget.py` | Cost estimate and append-only ledger; asks before crossing a spend cap. |
+| `labelpage.py` | Local-only blind labelling page for the human spot check. |
+
+## Example results
+
+Reflect-only, 237 questions, paired against gpt-6.1-sol, Claude-judged:
+
+| Model | Accuracy | Facts covered | Verdict |
+|---|---|---|---|
+| gpt-6.1-sol (baseline) | 0.717 | 0.714 | — |
+| gpt-6.1-sol via OpenRouter | 0.734 | 0.714 | tie (host check) |
+| MiniMax-M3.1-Flash via OpenRouter | 0.705 | 0.766 | tie; facts covered significantly better |
+| MiniMax-M3 | 0.650 | 0.681 | accuracy significantly worse |
+
+## License
+
+MIT

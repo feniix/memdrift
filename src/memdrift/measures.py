@@ -1,0 +1,119 @@
+"""Measures from stage labels (DESIGN.md §5), one value set per document, question or page, and the
+noise floor between two runs of the same configuration (§9)."""
+
+from __future__ import annotations
+
+import statistics
+
+from . import stats
+
+CREDIT = {"full": 1.0, "partial": 0.5}
+
+
+def _rate(xs: list, pred) -> float | None:
+    return sum(1 for x in xs if pred(x)) / len(xs) if xs else None
+
+
+def fact_measures(labels: list[dict], nuggets: list[dict]) -> dict:
+    """One document's facts. Vital recall: each vital nugget's best match (full 1, partial 0.5)."""
+    fs = [f for f in labels if not f.get("missing")]
+    best: dict[str, float] = {}
+    for f in fs:
+        for nid, degree in f.get("matches", []):
+            best[nid] = max(best.get(nid, 0.0), CREDIT.get(degree, 0.0))
+    vital = [n["id"] for n in nuggets if n["importance"] == "vital"]
+    return {"facts": len(fs),
+            "vital_recall": sum(best.get(v, 0.0) for v in vital) / len(vital) if vital else None,
+            "precision": _rate(fs, lambda f: f["support"] == "supported"),
+            "hallucination": _rate(fs, lambda f: f["support"] in ("contradicted", "unsupported")),
+            "missed_change": _rate(fs, lambda f: f["missed_change"] == "yes"),
+            "untimed_state": _rate(fs, lambda f: f["untimed_state"] == "yes"),
+            "standalone": _rate(fs, lambda f: f["standalone"] == "yes"),
+            "in_mission": _rate(fs, lambda f: f["in_mission"] == "yes")}
+
+
+def observation_measures(observations: list[dict]) -> dict:
+    """Observations that draw on one document, their claims pooled."""
+    obs = [o for o in observations if not o.get("missing")]
+    claims = [c for o in obs for c in o.get("claims", [])]
+    return {"observations": len(obs),
+            "attribution_precision": _rate(claims, lambda c: c["attribution"] == "supported"),
+            "outdated_claims": _rate(claims, lambda c: c.get("outdated") == "yes"),
+            "wrong_merge": _rate(obs, lambda o: o.get("wrong_merge") == "yes")}
+
+
+def recall_measures(labels: list[dict]) -> dict:
+    ls = [x for x in labels if not x.get("missing")]
+    return {"nugget_recall": sum(CREDIT.get(x["present"], 0.0) for x in ls) / len(ls) if ls else None}
+
+
+def answer_measures(a: dict) -> dict:
+    ns = [v for v in (a.get("nuggets") or {}).values() if v]
+    cl = a.get("claims", [])
+    correct = a.get("grade") == "correct"
+    return {"relaxed": float(correct), "strict": float(correct and a.get("outdated") != "yes"),
+            "not_attempted": float(a.get("grade") == "not_attempted"),
+            "nugget_recall": sum(CREDIT.get(v, 0.0) for v in ns) / len(ns) if ns else None,
+            "grounded_precision": _rate(cl, lambda c: c["support"] == "supported")}
+
+
+def page_measures(p: dict) -> dict:
+    cl = p.get("claims", [])
+    parts = p.get("parts", [])
+    return {"claim_precision": _rate(cl, lambda c: c["support"] == "supported"),
+            "contradicted": _rate(cl, lambda c: c["support"] == "contradicted"),
+            "outdated_claims": _rate(cl, lambda c: c.get("outdated") == "yes"),
+            "parts_covered": sum(CREDIT.get({"covered": "full"}.get(x.get("coverage"), x.get("coverage")), 0.0) for x in parts) / len(parts) if parts else None,
+            "claims": len(cl)}
+
+
+def noise_floor(run1: dict, run2: dict) -> dict:
+    """Paired differences (run2 - run1) over units with a value in both runs: the noise floor of one
+    measure, and the smallest effect a same-size comparison could detect (80% power, alpha 0.05)."""
+    keys = sorted(k for k in run1 if k in run2 and run1[k] is not None and run2[k] is not None)
+    d = [run2[k] - run1[k] for k in keys]
+    if len(d) < 2:
+        return {"n": len(d)}
+    sd = statistics.stdev(d)
+    return {"n": len(d), "mean_run1": statistics.fmean(run1[k] for k in keys), "mean_run2": statistics.fmean(run2[k] for k in keys),
+            "mean_diff": statistics.fmean(d), "sd_diff": sd, "p": stats.paired_permutation(d, n_perm=20_000) if sd > 0 else 1.0,
+            "detectable_effect": stats.detectable_effect(sd, len(d)) if sd > 0 else 0.0}
+
+
+LOWER_IS_BETTER = {"facts.hallucination", "facts.missed_change", "facts.untimed_state", "observations.outdated_claims",
+                   "observations.wrong_merge", "answer.not_attempted", "page.contradicted", "page.outdated_claims"}
+COUNTS = {"facts.facts", "observations.observations", "page.claims"}  # reported, never judged better or worse
+
+
+def compare(base: dict, chal: dict, alpha: float = 0.05) -> dict:
+    """Challenger vs baseline from {(run, stage, measure): {unit: value}}. Units pair within the same
+    run (a challenger's runN is built on, or replays like, baseline runN) and pool over runs.
+    Holm-corrected paired permutation p over the judged measures; verdict better / worse / n.s."""
+    rows = {}
+    for key in sorted({f"{s}.{m}" for (_, s, m) in chal}):
+        s, m = key.split(".", 1)
+        b, c = [], []
+        for (run, s2, m2), vals in chal.items():
+            if (s2, m2) != (s, m):
+                continue
+            bv = base.get((run, s, m), {})
+            for u, v in vals.items():
+                if v is not None and bv.get(u) is not None:
+                    b.append(bv[u]); c.append(v)
+        if len(b) < 2:
+            continue
+        d = [y - x for x, y in zip(b, c)]
+        sd = statistics.stdev(d)
+        rows[key] = {"n": len(d), "mean_run1": statistics.fmean(b), "mean_run2": statistics.fmean(c),
+                     "mean_diff": statistics.fmean(d), "sd_diff": sd,
+                     "p": stats.paired_permutation(d, n_perm=20_000) if sd > 0 else (1.0 if not any(d) else 0.0)}
+    judged = [k for k in rows if k not in COUNTS]
+    for k, ph in zip(judged, stats.holm([rows[k]["p"] for k in judged])):
+        r = rows[k]
+        r["p_holm"] = ph
+        up = r["mean_diff"] > 0
+        r["verdict"] = "n.s." if ph >= alpha else ("better" if up != (k in LOWER_IS_BETTER) else "worse")
+    for k in rows:
+        if k in COUNTS:
+            rows[k].update(p_holm=rows[k]["p"], verdict="count")
+    return rows
