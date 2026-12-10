@@ -4,6 +4,8 @@ Measures how well a [Hindsight](https://github.com/vectorize-io/hindsight) memor
 with your projects, and whether a configuration change (a model, a provider, a reranker, a
 setting) makes it better or worse.
 
+**Guide:** https://feniix.github.io/memdrift/ · **For agents:** [llms.txt](https://feniix.github.io/memdrift/llms.txt)
+
 Most memory benchmarks ask about facts that never change. memdrift is built from **real change
 histories** (a ticket opened then closed, a cap changed from 300 to 100, a model swapped), so it
 also catches the failures that matter for coding agents: memory that keeps asserting an outdated
@@ -77,6 +79,7 @@ EOF
 | `MEMDRIFT_SOURCE_URL` | `http://localhost:8888` | Source Hindsight server |
 | `HINDSIGHT_IMAGE` | `ghcr.io/vectorize-io/hindsight:1.3.1` | Bench server image |
 | `BASELINE_MODEL` | `gpt-6.1-sol` | Model for the baseline replays |
+| `MEMDRIFT_LIVE_BEFORE` | none | Corpus cut date; source pages created on or after it are left out |
 | `CODEX_AUTH` | `$MEMDRIFT_HOME/codex-auth` if present | Codex login for the `openai-codex` provider |
 
 The bench runs as the container `hindsight-bench` on `127.0.0.1:18888`, with one Docker volume per

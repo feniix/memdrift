@@ -1,0 +1,108 @@
+# memdrift
+
+> memdrift measures how well a Hindsight memory server (github.com/vectorize-io/hindsight) keeps up with changing project facts, and whether a configuration change (LLM model, provider, reranker, setting) makes it better or worse. It builds a corpus from the user's own Hindsight banks and the real change histories in them, replays it into a throwaway Hindsight container, has LLM judges score each stage against a frozen rubric, and compares challenger configurations with the baseline using paired tests and a measured noise floor.
+
+This file tells a coding agent how to run memdrift for a user from start to finish. Read it all before running anything.
+
+- Repository: https://github.com/feniix/memdrift
+- Step-by-step guide for humans: https://feniix.github.io/memdrift/
+- Design (why each step exists): https://github.com/feniix/memdrift/blob/main/DESIGN.md
+- Terms: https://github.com/feniix/memdrift/blob/main/GLOSSARY.md
+
+## Rules for agents
+
+1. **Money.** Steps marked PAID call the Gemini API. Always run them first with `--estimate`, show the user the estimate, and ask the user for a cap in US dollars. Only then run the step with `--cap USD`. Never pick a cap yourself. If a run reaches the cap, ask the user before stopping or raising it. Challengers on pay-per-token providers (OpenRouter, etc.) cost money too: estimate first (gpt-6.1-sol-class models cost about $0.25 per reflect answer, 237 answers per run), ask for a cap, and watch the provider's usage while it runs.
+2. **Secrets.** Never print, log, or commit API keys. Keys go in environment variables; challenger configs name the variable (`API_KEY_VAR`), never the key.
+3. **Bank content stays private.** All outputs are written under `$MEMDRIFT_HOME`, outside the repository. Never copy them into the repository, an issue, a gist, or any external service.
+4. **Read-only source.** The source Hindsight server (`MEMDRIFT_SOURCE_URL`) is only read. Never retain into it, delete from it, or change its config.
+5. **Throwaway bench only.** `bench/up.sh` recreates the container `hindsight-bench` on 127.0.0.1:18888. Do not touch any other container. Do not delete Docker volumes (`hindsight-v1-*-db`, `hindsight-chal-*-db`); they hold the archived baseline.
+6. **Long steps.** Replays take hours and scoring takes hours. Run them in the background, report progress, and rerun the same command to resume after an interruption: every step resumes where it stopped.
+7. **Human steps.** A few steps need the user to label items in a local browser page. Start the page, give the user the URL, and wait. Do not label for them.
+8. **Do not edit the benchmark per test.** A new configuration is a new file in `challengers/`, nothing else.
+
+## Setup
+
+```bash
+git clone https://github.com/feniix/memdrift && cd memdrift
+uv sync && uv run pytest -q                       # expect all tests to pass
+export MEMDRIFT_HOME=~/.local/state/memdrift
+mkdir -p "$MEMDRIFT_HOME"
+cp bench/base.env.example "$MEMDRIFT_HOME/base.env"
+```
+
+Ask the user for, then set:
+
+- The source banks: `printf 'banks = ["coding-agent::a", "coding-agent::b"]\n' > "$MEMDRIFT_HOME/config.toml"` (or `MEMDRIFT_BANKS=a,b`). List the server's banks with `curl -s $MEMDRIFT_SOURCE_URL/v1/default/banks` if the user is unsure.
+- `MEMDRIFT_SOURCE_URL` (default http://localhost:8888).
+- The LLM provider and model for the bench in `$MEMDRIFT_HOME/base.env` (OpenAI-compatible endpoint with a key, or a Codex login in `$MEMDRIFT_HOME/codex-auth` through the proxy).
+- `GEMINI_API_KEY` for the paid corpus steps. The `claude` CLI must be logged in (judging runs with `claude -p`).
+- `MEMDRIFT_LIVE_BEFORE=YYYY-MM-DD`: the date the corpus is cut; pages created on or after it are left out.
+
+## Phase 1: build the corpus (once)
+
+Run in this order. All write under `$MEMDRIFT_HOME/score/corpus-v1/`. Reference cost: 156 documents took about $120 of Gemini and about 1,000 Claude calls.
+
+```bash
+B="uv run python -m memdrift.build"
+$B select                                   # free: choose ~100 documents
+$B mine                                     # free: find candidate change histories
+$B propose --estimate                       # PAID: ask for a cap, then: $B propose --cap N
+$B review-changes                           # Claude second opinion on each history
+$B accept-review-changes                    # -> changes/confirmed.json
+$B fetch                                    # free: document texts
+$B reference --estimate                     # PAID (the big one, ~75% of corpus cost); then --cap N
+$B questions --estimate                     # PAID; then --cap N
+$B review-questions                         # Claude keeps or rejects each question
+$B probes --estimate                        # PAID; then --cap N
+$B review-probes && $B accept-review-probes
+$B audit-nuggets                            # samples nuggets for the audit
+$B audit-judge                              # Claude audits the sample
+$B spot-check                               # HUMAN: prints a labelpage command; start it, give the user the URL
+$B spot-report                              # judge vs human agreement
+```
+
+Optional human approval passes instead of Claude's second opinion: `approve-changes`, `approve-questions`, `approve-probes` (each prints a labelpage command), then the matching `confirm-*` step.
+
+## Phase 2: baseline (once)
+
+```bash
+$B freeze-live                              # bank configs and pages from the source (read-only)
+./replay.sh run1                            # hours; lanes in parallel: ./replay.sh run1 big-bank small1,small2
+./replay.sh run2                            # a second replay gives the noise floor
+```
+
+Reference: about 11.5 hours per run with 2 lanes for 156 documents in 5 banks.
+
+## Phase 3: score and noise floor (once)
+
+```bash
+$B score                                    # Claude labels every unit of run1 and run2 (~8 h, ~2,200 calls)
+$B noise                                    # -> $MEMDRIFT_HOME/score/score-v1/<rubric>/noise.md
+```
+
+`noise.md` gives the smallest detectable difference per measure. Report it to the user.
+
+## Phase 4: test a configuration (each time)
+
+Write `challengers/NAME.conf`:
+
+```bash
+MODE=reflect                  # reflect: answer on a copy of the baseline's banks (~45 min); all: full replay (hours)
+MODEL=provider/model-id
+PROVIDER=openrouter           # any Hindsight provider: openai, openrouter, minimax, gemini, openai-codex, ...
+BASE_URL=https://openrouter.ai/api/v1   # required unless PROVIDER=openai-codex
+API_KEY_VAR=OPENROUTER_API_KEY          # name of the env var holding the key
+# EXTRA_BODY='{"thinking":{"type":"adaptive"}}'   # optional, single-quoted JSON
+```
+
+Then run `./challenge.sh NAME`. If some answers fail, rerun the same command (only the failed ones are retried). If they fail again because the model breaks Hindsight's response schema, `ALLOW_FAILED=1 ./challenge.sh NAME` scores them as empty answers; tell the user how many.
+
+Read `$MEMDRIFT_HOME/score/challengers/NAME/score/<rubric>/compare.md`. Each measure has baseline, challenger, diff, Holm-corrected p, the noise floor's detectable effect, and a verdict: better, worse, n.s. (not significant), or count. Lower is better for not_attempted, hallucination, missed_change, untimed_state, outdated_claims, wrong_merge, contradicted. Summarise for the user: the verdict on answer accuracy (`answer.strict`) first, then any significant measure, then failures, latency and cost. A difference smaller than the detectable effect is not evidence of a change.
+
+## Troubleshooting
+
+- `BASE_URL is required`: non-Codex providers need their own endpoint because base.env may route every role elsewhere.
+- HTTP 401 from OpenRouter "API keys are not supported by this endpoint": the role is still pointed at the global base URL; set `BASE_URL`.
+- HTTP 400 "requires adaptive thinking" (some MiniMax models): add `EXTRA_BODY='{"thinking":{"type":"adaptive"}}'`.
+- HTTP 402 / quota errors: the provider's plan limit. Stop, tell the user, rerun later; saved answers are kept.
+- "Reflect needs a model that follows a response schema" (500): the model breaks Hindsight's tool schema; see ALLOW_FAILED above.

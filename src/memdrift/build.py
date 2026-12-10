@@ -694,7 +694,7 @@ def step_audit_report(ctx: Ctx) -> None:
 
 # ------------------------------------------------------------------------------------ replay
 
-LIVE_BEFORE = "2026-12-06"  # pages created after the corpus was cut (the 12-07 initiative pages) are left out
+LIVE_BEFORE = os.environ.get("MEMDRIFT_LIVE_BEFORE", "9999-12-31")  # pages created on or after the corpus cut date are left out
 
 
 def step_freeze_live(ctx: Ctx) -> None:

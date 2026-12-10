@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memdrift guide</title>
+<meta name="description" content="Step-by-step guide to memdrift: measure whether a Hindsight memory server keeps up with changing project facts, and whether a configuration change helps.">
+<link rel="alternate" type="text/plain" href="llms.txt" title="llms.txt">
+<style>
+:root{--bg:#fbfaf7;--fg:#1c1c1a;--muted:#66655f;--card:#fff;--line:#e5e2da;--accent:#2f5bd3;--accent-bg:#eef2fd;--code:#f2f0ea;--paid:#a45a00;--paid-bg:#fdf1e2;--human:#1f7a4d;--human-bg:#e6f4ec}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141413;--fg:#ebeae5;--muted:#9d9c95;--card:#1d1d1b;--line:#33322e;--accent:#8aa7ff;--accent-bg:#1e2742;--code:#232320;--paid:#f0a54a;--paid-bg:#3a2a14;--human:#5cc28d;--human-bg:#15301f}}
+:root[data-theme="dark"]{--bg:#141413;--fg:#ebeae5;--muted:#9d9c95;--card:#1d1d1b;--line:#33322e;--accent:#8aa7ff;--accent-bg:#1e2742;--code:#232320;--paid:#f0a54a;--paid-bg:#3a2a14;--human:#5cc28d;--human-bg:#15301f}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+a{color:var(--accent)}
+.wrap{max-width:1100px;margin:0 auto;padding:0 16px;display:grid;grid-template-columns:220px 1fr;gap:40px}
+nav{position:sticky;top:0;align-self:start;padding:32px 0;font-size:.92rem}
+nav b{display:block;margin-bottom:10px}
+nav a{display:block;color:var(--muted);text-decoration:none;padding:4px 0}
+nav a:hover{color:var(--fg)}
+main{padding:32px 0 80px;min-width:0}
+header h1{font-size:2.2rem;margin:0}
+header p{font-size:1.1rem;color:var(--muted);margin:8px 0 20px;max-width:46em}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px}
+.btn{display:inline-block;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);text-decoration:none;color:var(--fg);font-weight:600;font-size:.92rem}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+h2{font-size:1.45rem;margin:56px 0 8px;padding-top:8px}
+h3{font-size:1.05rem;margin:28px 0 8px}
+p,li{max-width:48em}
+.lede{color:var(--muted);margin-top:0}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-x:auto;font-size:.86rem;line-height:1.5}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
+p code,li code,td code{background:var(--code);padding:1px 5px;border-radius:4px}
+.steps{counter-reset:s;list-style:none;padding:0;margin:0}
+.steps>li{counter-increment:s;position:relative;padding:0 0 0 44px;margin:22px 0;max-width:none}
+.steps>li::before{content:counter(s);position:absolute;left:0;top:0;width:30px;height:30px;border-radius:50%;background:var(--accent-bg);color:var(--accent);font-weight:700;display:flex;align-items:center;justify-content:center;font-size:.9rem}
+.steps>li>b{display:block;margin-bottom:2px}
+.tag{display:inline-block;font-size:.72rem;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:middle}
+.paid{background:var(--paid-bg);color:var(--paid)}.human{background:var(--human-bg);color:var(--human)}.long{background:var(--accent-bg);color:var(--accent)}
+.flow{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:20px 0}
+.flow div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+.flow b{display:block}.flow span{color:var(--muted);font-size:.88rem}
+.note{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;padding:12px 14px;margin:16px 0}
+.note.warn{border-left-color:var(--paid)}
+table{border-collapse:collapse;width:100%;font-size:.92rem;margin:12px 0}
+th,td{border-bottom:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+th{color:var(--muted);font-size:.8rem;text-transform:uppercase;letter-spacing:.03em}
+.tbl{overflow-x:auto}
+footer{color:var(--muted);font-size:.88rem;margin-top:60px;border-top:1px solid var(--line);padding-top:16px}
+@media (max-width:820px){.wrap{grid-template-columns:1fr;gap:0}nav{display:none}.flow{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+  <b>memdrift</b>
+  <a href="#what">What it does</a>
+  <a href="#agent">Let your agent run it</a>
+  <a href="#setup">0. Setup</a>
+  <a href="#corpus">1. Build the corpus</a>
+  <a href="#baseline">2. Baseline replays</a>
+  <a href="#score">3. Score and noise floor</a>
+  <a href="#challenge">4. Test a configuration</a>
+  <a href="#read">5. Read the results</a>
+  <a href="#cost">Time and cost</a>
+  <a href="#trouble">Troubleshooting</a>
+</nav>
+<main>
+<header>
+  <h1>memdrift</h1>
+  <p>Measure how well a <a href="https://github.com/vectorize-io/hindsight">Hindsight</a> memory server keeps up with your projects, and find out whether a new model, provider or setting makes it better or worse.</p>
+  <div class="btns">
+    <a class="btn primary" href="https://github.com/feniix/memdrift">GitHub repository</a>
+    <a class="btn" href="llms.txt">llms.txt for agents</a>
+    <a class="btn" href="https://github.com/feniix/memdrift/blob/main/DESIGN.md">Design</a>
+  </div>
+</header>
+
+<h2 id="what">What it does</h2>
+<p class="lede">Most memory benchmarks ask about facts that never change. memdrift is built from the <b>real change histories</b> in your own banks (a ticket opened then closed, a cap changed from 300 to 100, a model swapped), so it catches what matters for coding agents: memory that keeps asserting an outdated state, misses a change, or merges two states into one.</p>
+<div class="flow">
+  <div><b>1. Corpus</b><span>Sample your banks, mine change histories, write gold facts and questions.</span></div>
+  <div><b>2. Baseline</b><span>Replay the corpus twice into a throwaway Hindsight and archive every stage.</span></div>
+  <div><b>3. Noise floor</b><span>Judge both runs; their difference is the smallest change you can detect.</span></div>
+  <div><b>4. Challengers</b><span>One config file per idea; one command gives a paired verdict.</span></div>
+</div>
+<p>Steps 1–3 run once. After that, every new idea is one file and one command.</p>
+
+<h2 id="agent">Let your agent run it</h2>
+<p class="lede">Point a coding agent (Claude Code, Codex, Cursor, …) at <a href="llms.txt"><code>llms.txt</code></a>. It has the full sequence plus the rules an agent must follow: ask before any paid step, never print keys, keep bank content out of the repository, and hand the labelling steps to you.</p>
+<pre><code>Read https://feniix.github.io/memdrift/llms.txt and run memdrift for me.
+Ask me before anything that costs money.</code></pre>
+
+<h2 id="setup">0. Setup</h2>
+<p class="lede">About 10 minutes.</p>
+<ol class="steps">
+  <li><b>Check the requirements</b>Docker, <a href="https://docs.astral.sh/uv/">uv</a>, Python 3.12+, a Hindsight server with the banks you want to measure, the <a href="https://claude.com/claude-code">Claude Code</a> CLI logged in (it is the judge), and a Gemini API key for the corpus steps.</li>
+  <li><b>Clone and test</b>
+<pre><code>git clone https://github.com/feniix/memdrift && cd memdrift
+uv sync && uv run pytest -q</code></pre></li>
+  <li><b>Pick a home for outputs</b>Everything memdrift writes contains your bank content, so it lives outside the repository.
+<pre><code>export MEMDRIFT_HOME=~/.local/state/memdrift
+mkdir -p "$MEMDRIFT_HOME"</code></pre></li>
+  <li><b>Configure the bench</b>Copy the example and set the LLM provider and model the throwaway Hindsight will use (any OpenAI-compatible endpoint, or a Codex login through the included logging proxy).
+<pre><code>cp bench/base.env.example "$MEMDRIFT_HOME/base.env"
+$EDITOR "$MEMDRIFT_HOME/base.env"</code></pre></li>
+  <li><b>Name the source banks and server</b>
+<pre><code>printf 'banks = ["coding-agent::my-app", "coding-agent::dotfiles"]\n' &gt; "$MEMDRIFT_HOME/config.toml"
+export MEMDRIFT_SOURCE_URL=http://localhost:8888   # read-only
+export MEMDRIFT_LIVE_BEFORE=2026-12-06             # corpus cut date
+export GEMINI_API_KEY=...</code></pre></li>
+</ol>
+
+<h2 id="corpus">1. Build the corpus</h2>
+<p class="lede">Once. A few hours of machine time, about 30 minutes of yours. Paid steps print an estimate first and refuse to run without a cap.</p>
+<pre><code>B="uv run python -m memdrift.build"</code></pre>
+<ol class="steps">
+  <li><b>Choose documents</b><code>$B select</code> picks ~100 documents across your banks, stratified by bank and type.</li>
+  <li><b>Find what changed</b><code>$B mine</code> finds candidate change histories, then <code>$B propose --estimate</code> and <code>$B propose --cap 10</code> structure them.<span class="tag paid">paid</span></li>
+  <li><b>Confirm the histories</b><code>$B review-changes</code> gets Claude's second opinion on each one; <code>$B accept-review-changes</code> keeps the confirmed ones.</li>
+  <li><b>Fetch texts</b><code>$B fetch</code> downloads the selected documents.</li>
+  <li><b>Write the reference</b><code>$B reference --estimate</code>, then <code>--cap</code>. Three writers and a merger extract gold facts (nuggets) from every document. This is about three quarters of the corpus cost.<span class="tag paid">paid</span></li>
+  <li><b>Draft questions</b><code>$B questions --cap …</code>, then <code>$B review-questions</code> keeps the answerable ones.<span class="tag paid">paid</span></li>
+  <li><b>Write probes</b><code>$B probes --cap …</code>, then <code>$B review-probes &amp;&amp; $B accept-review-probes</code>. Probes are synthetic documents that change a known state, to see whether memory notices.<span class="tag paid">paid</span></li>
+  <li><b>Audit the judge</b><code>$B audit-nuggets</code> then <code>$B audit-judge</code>: Claude checks a sample of nuggets against their documents.</li>
+  <li><b>Spot check</b><code>$B spot-check</code> prints a command that opens a local labelling page on <code>http://127.0.0.1:8765/</code>. Answer 30 items, one key each, then run <code>$B spot-report</code> to see how often you and the judge agree.<span class="tag human">you</span></li>
+</ol>
+<div class="note">Prefer to approve everything yourself? <code>approve-changes</code>, <code>approve-questions</code> and <code>approve-probes</code> open the same labelling page; finish with the matching <code>confirm-*</code> step.</div>
+
+<h2 id="baseline">2. Baseline replays</h2>
+<p class="lede">Once. Hours per run; run them in the background. Rerunning resumes.</p>
+<ol class="steps">
+  <li><b>Freeze the source's settings</b><code>$B freeze-live</code> records each bank's config and knowledge pages (read-only).</li>
+  <li><b>Replay twice</b>Each run gets its own Docker volume and replays every document in date order: retain, consolidate, refresh pages, answer questions, with a snapshot after each stage.<span class="tag long">hours</span>
+<pre><code>./replay.sh run1 big-bank small-a,small-b   # lanes run in parallel
+./replay.sh run2 big-bank small-a,small-b</code></pre></li>
+</ol>
+<div class="note warn">Keep the <code>hindsight-v1-run1-db</code> and <code>hindsight-v1-run2-db</code> volumes. Every challenger reads them.</div>
+
+<h2 id="score">3. Score and noise floor</h2>
+<p class="lede">Once. Claude judging, no Gemini spend.</p>
+<ol class="steps">
+  <li><b>Judge both runs</b><code>$B score</code> labels every fact, observation, answer and page with the frozen rubric.<span class="tag long">hours</span></li>
+  <li><b>Measure the noise floor</b><code>$B noise</code> compares run1 with run2. Same configuration, so any difference is noise; <code>noise.md</code> lists the smallest difference each measure can detect.</li>
+</ol>
+
+<h2 id="challenge">4. Test a configuration</h2>
+<p class="lede">Every time. About 45 minutes for a reflect-only test. Never edit the benchmark: a challenger is one file.</p>
+<ol class="steps">
+  <li><b>Write a challenger</b>
+<pre><code>cat &gt; challengers/my-model.conf &lt;&lt;'EOF'
+MODE=reflect                          # or: all (full replay of every stage, hours)
+MODEL=vendor/model-id
+PROVIDER=openrouter                   # any Hindsight provider
+BASE_URL=https://openrouter.ai/api/v1 # required unless PROVIDER=openai-codex
+API_KEY_VAR=OPENROUTER_API_KEY        # the variable's name, never the key
+EOF</code></pre></li>
+  <li><b>Run it</b><code>./challenge.sh my-model</code>. It copies the baseline's banks into the challenger's own volume, answers every question, scores the answers and compares them with the baseline. If some answers fail, run it again: only the failed ones are retried.</li>
+</ol>
+<div class="note warn">Pay-per-token providers cost real money: a gpt-6.1-sol-class model costs about $0.25 per answer, so about $60 a run; small models can cost under $2. Estimate before you run.</div>
+
+<h2 id="read">5. Read the results</h2>
+<p class="lede"><code>$MEMDRIFT_HOME/score/challengers/my-model/score/&lt;rubric&gt;/compare.md</code></p>
+<div class="tbl"><table>
+<thead><tr><th>Column</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>baseline / challenger</td><td>Mean per unit, paired over the same questions, facts or pages.</td></tr>
+<tr><td>diff</td><td>Challenger minus baseline.</td></tr>
+<tr><td>p (Holm)</td><td>Paired permutation test, corrected for testing many measures at once.</td></tr>
+<tr><td>noise-floor detectable</td><td>The smallest difference this benchmark can see for that measure.</td></tr>
+<tr><td>verdict</td><td><b>better</b>, <b>worse</b>, <b>n.s.</b> (not significant: no evidence of a change), or <b>count</b> (a size, not a quality).</td></tr>
+</tbody></table></div>
+<p>Start with <code>answer.strict</code> (answer accuracy). For measures like hallucination, outdated claims and not attempted, lower is better; the verdict already accounts for that.</p>
+<h3>Example</h3>
+<div class="tbl"><table>
+<thead><tr><th>Model (reflect, 237 questions)</th><th>Accuracy</th><th>Facts covered</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td>gpt-6.1-sol (baseline)</td><td>0.717</td><td>0.714</td><td>—</td></tr>
+<tr><td>gpt-6.1-sol via OpenRouter</td><td>0.734</td><td>0.714</td><td>tie: hosting changes nothing</td></tr>
+<tr><td>MiniMax-M3.1-Flash via OpenRouter</td><td>0.705</td><td>0.766</td><td>tie on accuracy; facts covered significantly better</td></tr>
+<tr><td>MiniMax-M3</td><td>0.650</td><td>0.681</td><td>accuracy significantly worse</td></tr>
+</tbody></table></div>
+
+<h2 id="cost">Time and cost</h2>
+<p class="lede">From the reference build: 156 documents in 5 banks.</p>
+<div class="tbl"><table>
+<thead><tr><th>Phase</th><th>Machine time</th><th>Your time</th><th>Spend</th></tr></thead>
+<tbody>
+<tr><td>Setup</td><td>—</td><td>10 min</td><td>—</td></tr>
+<tr><td>1. Corpus</td><td>a few hours</td><td>~30 min (spot check)</td><td>~$120 Gemini, ~1,000 Claude calls</td></tr>
+<tr><td>2. Baseline ×2</td><td>~11.5 h per run (2 lanes)</td><td>—</td><td>bench LLM tokens</td></tr>
+<tr><td>3. Score + noise</td><td>~8 h</td><td>—</td><td>~2,200 Claude calls</td></tr>
+<tr><td>4. Each challenger (reflect)</td><td>~45 min + scoring</td><td>1 min</td><td>$0 on a subscription; $2–60 pay-per-token</td></tr>
+</tbody></table></div>
+
+<h2 id="trouble">Troubleshooting</h2>
+<div class="tbl"><table>
+<thead><tr><th>Symptom</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td><code>BASE_URL is required</code></td><td>Non-Codex providers need their own endpoint in the challenger file.</td></tr>
+<tr><td>OpenRouter 401 "API keys are not supported by this endpoint"</td><td>The role still points at the global base URL: set <code>BASE_URL</code>.</td></tr>
+<tr><td>400 "requires adaptive thinking"</td><td>Add <code>EXTRA_BODY='{"thinking":{"type":"adaptive"}}'</code> (single quotes).</td></tr>
+<tr><td>402 or quota errors</td><td>The provider's plan limit. Rerun later; saved answers are kept.</td></tr>
+<tr><td>500 "Reflect needs a model that follows a response schema"</td><td>The model breaks Hindsight's tool schema. Rerun once; if it persists, <code>ALLOW_FAILED=1 ./challenge.sh NAME</code> scores those as empty answers.</td></tr>
+<tr><td>A step was interrupted</td><td>Run the same command again. Every step resumes.</td></tr>
+</tbody></table></div>
+
+<footer>memdrift is MIT licensed. Not affiliated with vectorize-io or Hindsight. <a href="https://github.com/feniix/memdrift">Source</a> · <a href="llms.txt">llms.txt</a></footer>
+</main>
+</div>
+</body>
+</html>
