@@ -197,7 +197,7 @@ def label_observations(observations: list[dict], changes: list[dict], judge, lab
     return out
 
 
-RECALL_PROMPT = """Below are the VITAL NUGGETS a coding agent should remember from one project document, and the OBSERVATIONS a memory system holds that draw on that document.
+NUGGET_RECALL_PROMPT = """Below are the VITAL NUGGETS a coding agent should remember from one project document, and the OBSERVATIONS a memory system holds that draw on that document.
 
 Refer to items by id only ("N2", "O5"). For EACH nugget, write a one-sentence rationale, then say whether the observations, taken together, state it: full (every distinct claim in the nugget is stated; dates, line numbers, sizes, commit hashes, review rounds and who-found-it may be missing, because identifiers are scored separately by code) | partial (some of its claims, or one stated with a different value) | absent. If present, give the observation ids that state it.
 
@@ -207,18 +207,18 @@ NUGGETS:
 OBSERVATIONS:
 {observations}"""
 
-RECALL_SCHEMA = {"type": "object", "properties": {"nuggets": {"type": "array", "items": {"type": "object", "properties": {
+NUGGET_RECALL_SCHEMA = {"type": "object", "properties": {"nuggets": {"type": "array", "items": {"type": "object", "properties": {
     "nugget": {"type": "string"}, "rationale": {"type": "string"},
     "present": {"type": "string", "enum": ["full", "partial", "absent"]},
     "observations": {"type": "array", "items": {"type": "string"}}},
     "required": ["nugget", "rationale", "present", "observations"]}}}, "required": ["nuggets"]}
 
 
-def label_recall(nuggets: list[dict], texts: list[str], judge, label: str = "") -> list[dict]:
+def label_nugget_recall(nuggets: list[dict], texts: list[str], judge, label: str = "") -> list[dict]:
     """Which vital nuggets appear in some of the given texts (observations), per nugget."""
     obs = "\n".join(f"O{k + 1}: {t}" for k, t in enumerate(texts)) or "(none)"
-    prompt = RECALL_PROMPT.format(nuggets=_nugget_lines(nuggets), observations=obs)
-    rows = judge.call(prompt, RECALL_SCHEMA, rubric=rubric_hash(), label=label)["json"].get("nuggets", [])
+    prompt = NUGGET_RECALL_PROMPT.format(nuggets=_nugget_lines(nuggets), observations=obs)
+    rows = judge.call(prompt, NUGGET_RECALL_SCHEMA, rubric=rubric_hash(), label=label)["json"].get("nuggets", [])
     got = _by_index(rows, "nugget", "N", [n["text"] for n in nuggets])
     return [{"id": n["id"], "present": got.get(k, {}).get("present", ""),
              "rationale": got.get(k, {}).get("rationale", ""), "missing": k not in got}
@@ -334,8 +334,8 @@ def label_page(name: str, question: str, page: str, reference: str, changes: lis
 
 
 def rubric_hash() -> str:
-    return RUBRIC_VERSION + ":" + digest([FACTS_PROMPT, FACTS_SCHEMA, OBS_PROMPT, OBS_SCHEMA, RECALL_PROMPT,
-                                          RECALL_SCHEMA, ANSWER_PROMPT, ANSWER_SCHEMA, PAGE_PROMPT, PAGE_SCHEMA])[:12]
+    return RUBRIC_VERSION + ":" + digest([FACTS_PROMPT, FACTS_SCHEMA, OBS_PROMPT, OBS_SCHEMA, NUGGET_RECALL_PROMPT,
+                                          NUGGET_RECALL_SCHEMA, ANSWER_PROMPT, ANSWER_SCHEMA, PAGE_PROMPT, PAGE_SCHEMA])[:12]
 
 # -------------------------------------------------------------------------------------- agreement
 

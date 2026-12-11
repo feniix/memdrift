@@ -1,8 +1,9 @@
-"""Measures from stage labels (DESIGN.md §5), one value set per document, question or page, and the
-noise floor between two runs of the same configuration (§9)."""
+"""Measures from stage labels (DESIGN.md §5) and label-free Recall IR metrics (ADR 0002), one value
+set per document, question or page, plus the noise floor (§9) and paired challenger comparison."""
 
 from __future__ import annotations
 
+import math
 import statistics
 
 from . import stats
@@ -42,9 +43,44 @@ def observation_measures(observations: list[dict]) -> dict:
             "wrong_merge": _rate(obs, lambda o: o.get("wrong_merge") == "yes")}
 
 
-def recall_measures(labels: list[dict]) -> dict:
+def nugget_recall_measures(labels: list[dict]) -> dict:
     ls = [x for x in labels if not x.get("missing")]
     return {"nugget_recall": sum(CREDIT.get(x["present"], 0.0) for x in ls) / len(ls) if ls else None}
+
+
+def recall_ir_measures(ranked_docs: list[str], gold_docs: set[str] | list[str], *, k: int = 10,
+                       prefix: str = "") -> dict:
+    """Deterministic pytrec_eval-aligned IR metrics for one answerable question (ADR 0002).
+
+    Linear gain for nDCG (grade / log2(rank + 1)), MAP@k divided by total relevant (map_cut),
+    untruncated MRR, and cutoff-free R-precision. Empty gold_docs returns None for every rate."""
+    gold = set(gold_docs)
+    if not gold:
+        raw = {"ndcg_at_10": None, "recall_at_10": None, "map_at_10": None, "mrr": None,
+               "hit_at_10": None, "r_precision": None, "documents_returned": len(ranked_docs)}
+        return {f"{prefix}{m}": v for m, v in raw.items()}
+    n_rel = len(gold)
+    dcg = 0.0
+    ap_sum = 0.0
+    hits_k = 0
+    for rank, did in enumerate(ranked_docs[:k], 1):
+        if did in gold:
+            hits_k += 1
+            dcg += 1.0 / math.log2(rank + 1)
+            ap_sum += hits_k / rank
+    idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, min(n_rel, k) + 1))
+    mrr = next((1.0 / rank for rank, did in enumerate(ranked_docs, 1) if did in gold), 0.0)
+    r_hits = sum(1 for did in ranked_docs[:n_rel] if did in gold)
+    raw = {
+        "ndcg_at_10": dcg / idcg if idcg else 0.0,
+        "recall_at_10": hits_k / n_rel,
+        "map_at_10": ap_sum / n_rel,
+        "mrr": mrr,
+        "hit_at_10": 1.0 if hits_k else 0.0,
+        "r_precision": r_hits / n_rel,
+        "documents_returned": len(ranked_docs),
+    }
+    return {f"{prefix}{m}": v for m, v in raw.items()}
 
 
 def answer_measures(a: dict, unanswerable: bool = False) -> dict:
@@ -85,32 +121,55 @@ def noise_floor(run1: dict, run2: dict) -> dict:
 
 LOWER_IS_BETTER = {"facts.hallucination", "facts.missed_change", "facts.untimed_state", "observations.outdated_claims",
                    "observations.wrong_merge", "answer.not_attempted", "page.contradicted", "page.outdated_claims"}
-COUNTS = {"facts.facts", "observations.observations", "page.claims"}  # reported, never judged better or worse
+COUNTS = {"facts.facts", "observations.observations", "page.claims",
+          "recall.documents_returned", "recall.obs_documents_returned"}  # reported, never judged better or worse
+# Non-inferiority margins for Recall stage primary measures (ADR 0002 / DESIGN 2026-12-10 §1).
+PRIMARY_MARGINS = {"recall.ndcg_at_10": 0.03, "recall.recall_at_10": 0.05}
+# Secondary and diagnostic IR measures are reported alongside primaries without entering the Holm family.
+SECONDARY = {
+    "recall.map_at_10", "recall.mrr", "recall.hit_at_10", "recall.r_precision",
+    "recall.obs_ndcg_at_10", "recall.obs_recall_at_10", "recall.obs_map_at_10",
+    "recall.obs_mrr", "recall.obs_hit_at_10", "recall.obs_r_precision",
+}
 
 
-def compare(base: dict, chal: dict, alpha: float = 0.05) -> dict:
+def compare(base: dict, chal: dict, alpha: float = 0.05, clusters: dict[str, str] | None = None) -> dict:
     """Challenger vs baseline from {(run, stage, measure): {unit: value}}. Units pair within the same
     run (a challenger's runN is built on, or replays like, baseline runN) and pool over runs.
-    Holm-corrected paired permutation p over the judged measures; verdict better / worse / n.s."""
+    Holm-corrected paired permutation p over primary judged measures (counts, secondary IR metrics
+    and observation-inclusive diagnostics stay outside the Holm family); non-inferiority margins
+    are evaluated via `stats.non_inferior` (clustered by bank when `clusters` is given)."""
     rows = {}
     for key in sorted({f"{s}.{m}" for (_, s, m) in chal}):
         s, m = key.split(".", 1)
-        b, c = [], []
+        b, c, unit_clusters = [], [], []
+        n_base, n_chal = 0, 0
         for (run, s2, m2), vals in chal.items():
             if (s2, m2) != (s, m):
                 continue
             bv = base.get((run, s, m), {})
+            n_chal += sum(1 for v in vals.values() if v is not None)
+            n_base += sum(1 for v in bv.values() if v is not None)
             for u, v in vals.items():
                 if v is not None and bv.get(u) is not None:
                     b.append(bv[u]); c.append(v)
+                    if clusters and u in clusters:
+                        unit_clusters.append(clusters[u])
         if len(b) < 2:
             continue
         d = [y - x for x, y in zip(b, c)]
         sd = statistics.stdev(d)
-        rows[key] = {"n": len(d), "mean_run1": statistics.fmean(b), "mean_run2": statistics.fmean(c),
-                     "mean_diff": statistics.fmean(d), "sd_diff": sd,
-                     "p": stats.paired_permutation(d, n_perm=20_000) if sd > 0 else (1.0 if not any(d) else 0.0)}
-    judged = [k for k in rows if k not in COUNTS]
+        row = {"n": len(d), "n_base": n_base, "n_chal": n_chal,
+               "mean_run1": statistics.fmean(b), "mean_run2": statistics.fmean(c),
+               "mean_diff": statistics.fmean(d), "sd_diff": sd,
+               "p": stats.paired_permutation(d, n_perm=20_000) if sd > 0 else (1.0 if not any(d) else 0.0)}
+        if key in PRIMARY_MARGINS:
+            margin = PRIMARY_MARGINS[key]
+            cl = unit_clusters if len(unit_clusters) == len(d) else None
+            ni = stats.non_inferior(d, margin, clusters=cl, conf=1 - alpha)
+            row.update(margin=ni.margin, lower=ni.lower, n_clusters=ni.n_clusters, within_margin=ni.passed)
+        rows[key] = row
+    judged = [k for k in rows if k not in COUNTS and k not in SECONDARY]
     for k, ph in zip(judged, stats.holm([rows[k]["p"] for k in judged])):
         r = rows[k]
         r["p_holm"] = ph
@@ -119,4 +178,6 @@ def compare(base: dict, chal: dict, alpha: float = 0.05) -> dict:
     for k in rows:
         if k in COUNTS:
             rows[k].update(p_holm=rows[k]["p"], verdict="count")
+        elif k in SECONDARY:
+            rows[k].update(p_holm=None, verdict="diagnostic" if k.startswith("recall.obs_") else "secondary")
     return rows

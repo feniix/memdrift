@@ -43,8 +43,12 @@ Noise floor (phase 5, Claude on the subscription, no Gemini):
 Challengers (challenge.sh runs these in order):
   replay --challenger NAME --run runN     full replay under the challenger's configuration
   reflect-only --challenger NAME --base runN   isolated reflect on baseline runN's banks
+  recall-only [--challenger NAME] --base runN [--recall-budget mid] [--recall-max-tokens 16000] [--recall-config-hash HASH]
+                                          isolated zero-LLM recall on baseline runN's consolidated snapshots
   score --challenger NAME                 Claude labels the challenger's outputs
   compare --challenger NAME               paired comparison with the baseline -> ../challengers/NAME/score/<rubric>/compare.{json,md}
+Maintenance:
+  migrate-nugget-recall [--apply]         rename legacy labels/*/run*/recall/ -> nugget_recall/ (dry-run unless --apply)
 
 Everything is written under --root (default $MEMDRIFT_HOME/score/corpus-v1; MEMDRIFT_HOME defaults to ~/.local/state/memdrift),
 outside the repository, because it is bank content.
@@ -93,7 +97,7 @@ AUDIT_RECALL_DOCS = 8
 
 # Token assumptions for estimates (chars/4 per token; output includes thinking).
 WRITER_MODEL = "gemini-4-hydrogen"  # 12-07 test: neon-medium quality (40/41 vital nuggets) at under half neon's price
-OUT_TOKENS = {"facts": 9000, "observations": 9000, "recall": 4000, "answer": 5000, "page": 8000,  # guesses, thinking included
+OUT_TOKENS = {"facts": 9000, "observations": 9000, "nugget_recall": 4000, "answer": 5000, "page": 8000,  # guesses, thinking included
               "propose": 2000, "writer_high": 8000, "merge": 9000, "link": 800, "questions": 9000, "probe": 11000}  # probe: measured 12-07, high thinking at temperature 1.0
 
 
@@ -810,11 +814,11 @@ def pilot_jobs(ctx: Ctx, full: bool = False, fact_batch: int = labels.FACT_BATCH
             if not vital:
                 continue
             if not obs:  # nothing to find the nuggets in: all absent, no call
-                jobs.append({"key": f"{run}/recall/{safe(did)}", "stage": "recall", "chars": 0,
+                jobs.append({"key": f"{run}/nugget_recall/{safe(did)}", "stage": "nugget_recall", "chars": 0,
                              "run": lambda j, vital=vital: [{"id": n["id"], "present": "absent", "rationale": "no observations cite this document", "missing": False} for n in vital]})
                 continue
-            jobs.append({"key": f"{run}/recall/{safe(did)}", "stage": "recall", "chars": sum(len(o["text"]) for o in obs) + sum(len(n["text"]) for n in vital),
-                         "run": lambda j, vital=vital, obs=obs, key=f"{run}/recall/{did}": labels.label_recall(vital, [o["text"] for o in obs], j, label=key)})
+            jobs.append({"key": f"{run}/nugget_recall/{safe(did)}", "stage": "nugget_recall", "chars": sum(len(o["text"]) for o in obs) + sum(len(n["text"]) for n in vital),
+                         "run": lambda j, vital=vital, obs=obs, key=f"{run}/nugget_recall/{did}": labels.label_nugget_recall(vital, [o["text"] for o in obs], j, label=key)})
         for bank, byid in sorted(bank_obs.items()):
             obs = [byid[i] for i in sorted(byid)]
             chg = pilot.changes_for(I["histories"], bank)
@@ -851,7 +855,7 @@ def pilot_jobs(ctx: Ctx, full: bool = False, fact_batch: int = labels.FACT_BATCH
 
 PILOT_FIELDS = {"facts": ["support", "missed_change", "untimed_state", "standalone", "in_mission", "matches"],
                 "observations": ["wrong_merge", "attribution", "outdated"],
-                "recall": ["present"], "answer": ["grade", "outdated"], "answer_nugget": ["present"],
+                "nugget_recall": ["present"], "answer": ["grade", "outdated"], "answer_nugget": ["present"],
                 "page": ["outdated"], "page_part": ["coverage"]}
 _WORST = {"supported": 0, "partly": 1, "unsupported": 2}
 
@@ -864,7 +868,7 @@ def _items(stage: str, key: str, labs) -> dict[str, list[dict]]:
     """One unit's labels as comparable items, by comparison set. Items a judge lost (no label) are
     marked missing and left out of agreement; the report counts them."""
     run = key.split("/")[0]
-    if stage in ("facts", "recall"):
+    if stage in ("facts", "nugget_recall"):
         return {stage: [{**x, "id": f"{run}|{x['id']}", "matches": json.dumps(x.get("matches", []))} for x in labs]}
     if stage == "observations":
         return {stage: [{"id": f"{run}|{x['id']}", "missing": x.get("missing", False), "wrong_merge": x.get("wrong_merge"),
@@ -880,9 +884,48 @@ def _items(stage: str, key: str, labs) -> dict[str, list[dict]]:
             "page_part": [{"id": f"{key}|{p.get('part')}", "coverage": p.get("coverage")} for p in labs.get("parts", [])]}
 
 
+def _check_unmigrated_nugget_recall(lab_root: Path) -> None:
+    """Refuse to run when any legacy `run*/recall/` nugget-recall label dir exists under `lab_root`,
+    even beside an existing `nugget_recall/`, so old labels are never silently skipped or re-billed."""
+    if not lab_root.is_dir():
+        return
+    legacy = [p for p in sorted(lab_root.glob("**/run*/recall")) if p.is_dir()]
+    if legacy:
+        shown = ", ".join(str(p) for p in legacy[:4])
+        raise SystemExit(
+            f"found {len(legacy)} unmigrated legacy nugget-recall dir(s) ({shown}); "
+            "run `uv run python -m memdrift.build migrate-nugget-recall` to inspect and `--apply` to rename."
+        )
+
+
+def step_migrate_nugget_recall(ctx: Ctx, apply: bool = False) -> None:
+    """Rename legacy `labels/*/run*/recall/` directories to `nugget_recall/` across score-v1,
+    pilot-v1 and challengers. Dry-run by default; pass `--apply` after maintainer approval."""
+    score_root = ctx.root.parent
+    found = [p for p in sorted(score_root.glob("**/labels/*/run*/recall")) if p.is_dir()]
+    if not found:
+        print("no legacy labels/*/run*/recall/ directories to migrate")
+        return
+    conflicts = [p for p in found if (p.parent / "nugget_recall").exists()]
+    if conflicts:
+        raise SystemExit(f"cannot migrate: destination nugget_recall/ already exists next to {conflicts[0]}")
+    for p in found:
+        dst = p.parent / "nugget_recall"
+        if apply:
+            p.rename(dst)
+            print(f"renamed {p} -> {dst}")
+        else:
+            print(f"[dry-run] would rename {p} -> {dst}")
+    if apply:
+        print("note: re-run `uv run python -m memdrift.build noise` so noise.json updates recall.nugget_recall -> nugget_recall.nugget_recall")
+    else:
+        print(f"{len(found)} directory(ies) found; re-run with `--apply` to rename (then re-run `noise`).")
+
+
 def step_pilot(ctx: Ctx) -> None:
     jobs = pilot_jobs(ctx)
     out = ctx.root.parent / "pilot-v1" / labels.RUBRIC_VERSION
+    _check_unmigrated_nugget_recall(out / "labels")
     judges = {"gemini": ctx.gemini(level="medium", expected=0.25), "claude": ctx.claude()}
 
     def one(arg):
@@ -933,7 +976,7 @@ def step_pilot(ctx: Ctx) -> None:
 
 
 SPOT_LABELS = [("facts", "support", 5), ("facts", "missed_change", 3), ("facts", "in_mission", 3), ("facts", "matches", 4),
-               ("observations", "attribution", 7), ("observations", "outdated", 3), ("recall", "present", 3),
+               ("observations", "attribution", 7), ("observations", "outdated", 3), ("nugget_recall", "present", 3),
                ("answer_nugget", "present", 2)]
 
 
@@ -942,6 +985,7 @@ def step_spot_labels(ctx: Ctx) -> None:
     ones. The maintainer gives the label blind; both judges' labels are stored for agreement and PPI."""
     I = _pilot_inputs(ctx)
     base = ctx.root.parent / "pilot-v1" / labels.RUBRIC_VERSION / "labels"
+    _check_unmigrated_nugget_recall(base)
     rng = random.Random(11)
     texts = {k: audit.readable(d["text"]) for k, d in I["docs"].items()}
     nug = {n["id"]: n for r in I["refs"].values() for n in r["nuggets"]}
@@ -1019,11 +1063,11 @@ def step_spot_labels(ctx: Ctx) -> None:
                     items.append({"id": str(k), "label": "observations.outdated", "gemini": gl, "claude": cl,
                                   "text": f"OBSERVATION: {o['text']}\n\nKNOWN CHANGES:\n{labels.change_lines(chg)}",
                                   "ask": "Does it state an EARLIER state of a known change as current?", "options": ["yes", "no"]})
-            elif stage == "recall":
+            elif stage == "nugget_recall":
                 did = next(i for i in bank_of if pilot.safe_name(i) == k[1])
                 obs = pilot.observations_for(snap(run, bank_of[did], "consolidated"), did)
                 ranked = sorted(obs, key=lambda o: -len(set(o["text"].lower().split()) & set(nug[k[2]]["text"].lower().split())))[:4]
-                items.append({"id": str(k), "label": "recall.present", "gemini": g[k]["present"], "claude": c[k]["present"],
+                items.append({"id": str(k), "label": "nugget_recall.present", "gemini": g[k]["present"], "claude": c[k]["present"],
                               "text": f"NUGGET: {nug[k[2]]['text']}\n\nCLOSEST OBSERVATIONS (of {len(obs)}):\n" + "\n".join(f"- {o['text']}" for o in ranked),
                               "ask": "Do the observations state the nugget (dates/hashes may be missing)?", "options": ["full", "partial", "absent"]})
             else:
@@ -1059,6 +1103,7 @@ def step_score(ctx: Ctx, name: str | None = None) -> None:
     NAME) with the frozen rubric. Subscription calls only, no Gemini. Resumable."""
     assert labels.rubric_hash() == labels.FROZEN_RUBRIC
     base, sdir, runs = _source(ctx, name)
+    _check_unmigrated_nugget_recall(sdir / "labels")
     jobs = pilot_jobs(ctx, full=True, fact_batch=SCORE_FACT_BATCH, obs_batch=SCORE_OBS_BATCH, base=base, runs=runs)
     out = sdir / "labels" / "claude"
     judge = ctx.claude()
@@ -1086,6 +1131,7 @@ def step_score(ctx: Ctx, name: str | None = None) -> None:
 def unit_measures(ctx: Ctx, name: str | None = None) -> dict:
     """{(run, stage, measure): {unit: value}} from a configuration's labels."""
     base, sdir, runs = _source(ctx, name)
+    _check_unmigrated_nugget_recall(sdir / "labels")
     I = _pilot_inputs(ctx, full=True, base=base)
     lab = sdir / "labels" / "claude"
     safe_doc = {safe(i): (b, i) for (b, i) in I["docs"]}
@@ -1110,8 +1156,16 @@ def unit_measures(ctx: Ctx, name: str | None = None) -> dict:
                 mine = [obs[o["id"]] for o in pilot.observations_for(snaps[b], d) if o["id"] in obs]
                 if mine:
                     put(run, "observations", d, measures.observation_measures(mine))
-        for f in (lab / run / "recall").glob("*.json"):
-            put(run, "recall", safe_doc[f.stem][1], measures.recall_measures(load(f)["labels"]))
+        for f in (lab / run / "nugget_recall").glob("*.json"):
+            put(run, "nugget_recall", safe_doc[f.stem][1], measures.nugget_recall_measures(load(f)["labels"]))
+        for f in (base / run / "recall").glob("recall-*.json"):
+            for row in load(f).get("results", []):
+                gold = row.get("supporting_documents") or []
+                # Failed queries (under ALLOW_FAILED=1) score as empty retrieval (miss = 0), never silently dropped.
+                docs_f = [] if row.get("error") else (row.get("documents") or [])
+                docs_o = [] if row.get("error") else (row.get("documents_with_observations") or [])
+                put(run, "recall", row["id"], measures.recall_ir_measures(docs_f, gold))
+                put(run, "recall", row["id"], measures.recall_ir_measures(docs_o, gold, prefix="obs_"))
         for f in (lab / run / "answer").glob("*.json"):
             a = load(f)["labels"]
             q = I["questions"].get(a["id"], {})
@@ -1143,19 +1197,51 @@ def step_compare(ctx: Ctx, name: str) -> None:
     """Challenger NAME vs the baseline, paired per unit and per run (the challenger's run1 was built
     on, or replayed like, baseline run1). Holm-corrected; the noise floor is shown beside each."""
     chal, base = unit_measures(ctx, name), unit_measures(ctx)
+    chal_recall = {r for (r, s, _) in chal if s == "recall"}
+    base_recall = {r for (r, s, _) in base if s == "recall"}
+    missing_recall = sorted(chal_recall - base_recall)
+    if missing_recall:
+        b = missing_recall[0]
+        raise SystemExit(
+            f"baseline has no recall results for {missing_recall}; creating baseline recall data writes under "
+            f"baseline-v1/{b}/recall/ (run for run1 and run2 after maintainer approval):\n"
+            f"  ROLE=RECALL WORKER=false VOL=hindsight-v1-{b}-recall-db ./bench/up.sh none && "
+            f"uv run python -u -m memdrift.build recall-only --base {b}"
+        )
+    qs = load(ctx.root / "questions/confirmed.json")
+    clusters = {q["id"]: q["bank"] for q in qs}
+    expected_recall = sum(1 for q in qs if q.get("supporting_documents"))
     noise = load(_score_dir(ctx) / "noise.json") if (_score_dir(ctx) / "noise.json").exists() else {}
-    rows = measures.compare(base, chal)
+    rows = measures.compare(base, chal, clusters=clusters)
     out = _source(ctx, name)[1]
     save(out / "compare.json", rows)
     lines = [f"# {name} vs baseline (gpt-6.1-sol), rubric {labels.rubric_hash()}, Claude labels", "",
-             "Paired per unit over the challenger's runs. diff = challenger - baseline. Holm-corrected p.",
-             "Lower is better for: " + ", ".join(sorted(measures.LOWER_IS_BETTER)) + ".", "",
-             "| measure | n | baseline | challenger | diff | p (Holm) | noise-floor detectable | verdict |",
-             "|---|---|---|---|---|---|---|---|"]
+             "Paired per unit over the challenger's runs. diff = challenger - baseline. Holm-corrected p over primary measures.",
+             "Lower is better for: " + ", ".join(sorted(measures.LOWER_IS_BETTER)) + ".", ""]
+    if "recall.ndcg_at_10" in rows:
+        n_runs = max(1, len(chal_recall))
+        got_n = rows["recall.ndcg_at_10"]["n"]
+        if got_n != expected_recall * n_runs:
+            lines.append(f"**Warning:** paired recall n={got_n} (expected {expected_recall * n_runs} across {n_runs} run(s)).")
+        chal_root = _source(ctx, name)[0]
+        trunc = sum(1 for r in chal_recall for f in (chal_root / r / "recall").glob("recall-*.json")
+                    for row in load(f).get("results", []) if row.get("source_facts_truncated"))
+        if trunc:
+            lines.append(f"**Note:** {trunc} recall query(ies) reported `source_facts_truncated=true` in observation diagnostics.")
+        if lines[-1]:
+            lines.append("")
+    lines += ["| measure | n | baseline | challenger | diff | p (Holm) | noise-floor detectable | verdict |",
+              "|---|---|---|---|---|---|---|---|"]
     for k, r in rows.items():
         de = noise.get(k, {}).get("detectable_effect")
-        lines.append(f"| {k} | {r['n']} | {r['mean_run1']:.3f} | {r['mean_run2']:.3f} | {r['mean_diff']:+.3f} | {r['p_holm']:.3f} | "
-                     f"{'' if de is None else f'{de:.3f}'} | {r['verdict']} |")
+        p_str = f"raw {r['p']:.3f}" if r.get("p_holm") is None else f"{r['p_holm']:.3f}"
+        n_str = str(r["n"]) if r.get("n_base") == r.get("n_chal") == r["n"] else f"{r['n']} ({r.get('n_base')}/{r.get('n_chal')})"
+        verdict = r["verdict"]
+        if "margin" in r:
+            verdict = (f"{verdict} ({'ok' if r['within_margin'] else 'FAIL'} "
+                       f"lo={r['lower']:+.3f} k={r['n_clusters']} > -{r['margin']:.2f})")
+        lines.append(f"| {k} | {n_str} | {r['mean_run1']:.3f} | {r['mean_run2']:.3f} | {r['mean_diff']:+.3f} | {p_str} | "
+                     f"{'' if de is None else f'{de:.3f}'} | {verdict} |")
     write_atomic(out / "compare.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
 
@@ -1177,6 +1263,60 @@ def step_reflect_only(ctx: Ctx, name: str, base: str) -> None:
     _parallel(one, sorted(live), workers=5)
     print(f"reflect-only {name} on {base} done")
 
+
+def run_recall_bank(bench, out: Path, bank: str, target: str, snap: Path, expected_docs: int,
+                    expected_obs: int, questions: list[dict], cfg: replay.RecallConfig) -> None:
+    """Import `snap` into `target` unless documents + observations are already complete, verify
+    counts after import, then run `Replay.recall` into `out / recall/recall-<short>.json`."""
+    sb = replay.short(bank)
+    have_docs = len(bench.documents(target))
+    have_obs = (bench.stats(target).get("total_observations") or 0) if have_docs else 0
+    if have_docs < expected_docs or (expected_obs and have_obs < expected_obs):
+        if not snap.exists():
+            raise SystemExit(f"missing consolidated snapshot {snap}")
+        print(f"== import {snap.name} -> {target} (have {have_docs}/{expected_docs} docs, {have_obs}/{expected_obs} obs)", flush=True)
+        bench.import_bank(snap, target)
+        got_docs = len(bench.documents(target))
+        got_obs = bench.stats(target).get("total_observations") or 0
+        if got_docs < expected_docs or (expected_obs and got_obs < expected_obs):
+            raise SystemExit(
+                f"incomplete import into {target}: got {got_docs}/{expected_docs} docs, {got_obs}/{expected_obs} obs"
+            )
+    print(f"== recall {bank} -> {target} (budget={cfg.budget}, max_tokens={cfg.max_tokens}, hash={cfg.config_hash})", flush=True)
+    replay.Replay(bench, out).recall(target, questions, f"recall/recall-{sb}.json", cfg)
+
+
+def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mid", max_tokens: int = 16000,
+                     config_hash: str = "") -> None:
+    """Isolated zero-LLM Recall stage (ADR 0002): verifies zero-LLM isolation on the running bench,
+    imports each bank's archived consolidated snapshot from baseline `base` into a config-scoped
+    bank, verifies document & observation counts, queries all scorable answerable questions, and
+    enforces the failed-query gate (for both baseline and challengers)."""
+    live = load(ctx.root / "live.json")
+    docs = documents(ctx)
+    qs = load(ctx.root / "questions/confirmed.json")
+    snap_dir = _source(ctx, None)[0] / base / "snapshots"
+    out = _source(ctx, name or None)[0] / base
+    bench = replay.Bench()
+    bench.verify_recall_isolation()
+    cfg_hash = config_hash or bench.recall_env_hash(budget, max_tokens)
+    cfg = replay.RecallConfig(budget=budget, max_tokens=max_tokens, config_hash=cfg_hash)
+    for b in sorted(live):
+        sb = replay.short(b)
+        expected_docs = sum(1 for d in docs if d["bank"] == b)
+        cons_file = _source(ctx, None)[0] / base / f"consolidate-{sb}.json"
+        expected_obs = (load(cons_file).get("stats_after", {}).get("total_observations") or 0) if cons_file.exists() else 0
+        target = f"v1-{base}-recall-{cfg_hash}::{sb}"
+        run_recall_bank(bench, out, b, target, snap_dir / f"{sb}-consolidated.zip",
+                        expected_docs, expected_obs, [dict(q) for q in qs if q["bank"] == b], cfg)
+    failed = sum(1 for f in (out / "recall").glob("recall-*.json")
+                 for row in load(f).get("results", []) if row.get("error"))
+    if failed and os.environ.get("ALLOW_FAILED") != "1":
+        raise SystemExit(
+            f"recall-only {name or 'baseline'} had {failed} failed query(ies); rerun to retry or set ALLOW_FAILED=1 to score failures as misses"
+        )
+    print(f"recall-only {name or 'baseline'} on {base} done -> {out / 'recall'} (failed={failed})")
+
 # --------------------------------------------------------------------------------------- main
 
 PAID = {"pilot": step_pilot, "propose": step_propose, "reference": step_reference, "questions": step_questions, "probes": step_probes}
@@ -1190,8 +1330,12 @@ def main(argv=None) -> None:
     ap.add_argument("--estimate", action="store_true", help="print the estimate for a paid step and stop")
     ap.add_argument("--pilot", type=int, default=0, help="reference only: run on N documents spread over the lengths")
     ap.add_argument("--run", default="pilot", help="replay only: run name (pilot, run1, run2)")
-    ap.add_argument("--base", default="run2", help="reflect-only: baseline run whose banks are answered on")
-    ap.add_argument("--challenger", default="", help="replay / reflect-only / score / compare: challenger name "
+    ap.add_argument("--base", default="run2", help="reflect-only / recall-only: baseline run whose banks/snapshots are used")
+    ap.add_argument("--recall-budget", default="mid", help="recall-only: recall budget (default mid)")
+    ap.add_argument("--recall-max-tokens", type=int, default=16000, help="recall-only: recall max_tokens (default 16000)")
+    ap.add_argument("--recall-config-hash", default="", help="recall-only: hash of bench/recall settings (default: computed from bench env)")
+    ap.add_argument("--apply", action="store_true", help="migrate-nugget-recall: actually rename directories (default dry-run)")
+    ap.add_argument("--challenger", default="", help="replay / reflect-only / recall-only / score / compare: challenger name "
                                                      "(outputs under ../challengers/NAME)")
     ap.add_argument("--banks", default="", help="replay only: comma-separated bank short names (default all)")
     a = ap.parse_args(argv)
@@ -1241,6 +1385,11 @@ def main(argv=None) -> None:
                     _source(ctx, a.challenger)[0] if a.challenger else None)
     elif s == "reflect-only":
         step_reflect_only(ctx, a.challenger, a.base)
+    elif s == "recall-only":
+        step_recall_only(ctx, a.challenger or None, a.base, budget=a.recall_budget, max_tokens=a.recall_max_tokens,
+                         config_hash=a.recall_config_hash)
+    elif s == "migrate-nugget-recall":
+        step_migrate_nugget_recall(ctx, apply=a.apply)
     elif s == "score":
         step_score(ctx, a.challenger or None)
     elif s == "compare":

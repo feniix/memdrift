@@ -1,12 +1,14 @@
-"""Replaying a corpus into bench banks: the baseline runs of DESIGN.md §9.
+"""Replaying a corpus into bench banks: the baseline runs of DESIGN.md §9 and isolated Recall (ADR 0002).
 
 One bank at a time, on the throwaway `hindsight-bench` container (never production):
 1. create the bank with production's config, auto-consolidation off;
 2. retain every document in original date order, with its original timestamp and fields;
 3. snapshot the bank (the facts: input for isolated consolidation runs);
-4. consolidate and wait until idle, then snapshot again (input for isolated refresh/reflect runs);
+4. consolidate and wait until idle, then snapshot again (input for isolated recall/refresh/reflect runs);
 5. create production's pages and wait for their refresh;
 6. reflect every question and query.
+Isolated zero-LLM Recall (`Replay.recall`) imports consolidated snapshots under
+`HINDSIGHT_API_LLM_PROVIDER=none` and queries every answerable question.
 
 Every stage writes its output under `out/`, and a rerun skips stages whose output exists; an
 interrupted retain continues after the last document the bank already holds. Retain runs with
@@ -16,6 +18,8 @@ consolidation then processes all facts in one pass rather than after each docume
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import hashlib
 import json
 import subprocess
 import time
@@ -28,6 +32,40 @@ from pathlib import Path
 ITEM_FIELDS = ("context", "metadata", "tags", "observation_scopes", "strategy")
 # Config keys that change what a replay produces: a bank created without them is not production's.
 VITAL_CONFIG = ("retain_", "consolidation_", "observations_", "enable_", "reflect_", "mental_model_", "entit")
+RECALL_ROLES = ("RETAIN", "CONSOLIDATION", "REFLECT", "MENTAL_MODEL_REFRESH")
+
+
+@dataclass(frozen=True)
+class RecallConfig:
+    """Parameters governing an isolated Recall stage run (ADR 0002)."""
+    budget: str = "mid"
+    max_tokens: int = 16000
+    config_hash: str = ""
+
+
+def collapse_documents(results: list[dict], source_facts: dict[str, dict] | None = None, *,
+                       include_observations: bool = False) -> list[str]:
+    """Unique document_ids in best-rank order. Facts map 1:1; observations (when enabled) expand to
+    all of their source facts' document_ids at the observation's rank (ADR 0002)."""
+    seen: set[str] = set()
+    ranked: list[str] = []
+    sf = source_facts or {}
+    for item in results:
+        ftype = item.get("type") or item.get("fact_type") or ""
+        if ftype == "observation":
+            if not include_observations:
+                continue
+            for fid in item.get("source_fact_ids") or []:
+                did = (sf.get(fid) or {}).get("document_id")
+                if did and did not in seen:
+                    seen.add(did)
+                    ranked.append(did)
+        else:
+            did = item.get("document_id")
+            if did and did not in seen:
+                seen.add(did)
+                ranked.append(did)
+    return ranked
 
 
 def now() -> str:
@@ -191,6 +229,56 @@ class Replay:
         self._save(name, {"bank": bank, "budget": self.budget, "answers": rows})
         (self.out / partial).unlink(missing_ok=True)
 
+    def recall(self, bank: str, questions: list[dict], name: str, cfg: RecallConfig | None = None) -> None:
+        """Isolated zero-LLM Recall stage (ADR 0002): queries every answerable question with
+        supporting_documents (skipping unanswerables), recording facts-only and observation-expanded
+        document rankings. Resumes from `.partial` only when budget, max_tokens and config_hash match."""
+        cfg = cfg or RecallConfig()
+        scorable = [q for q in questions if q.get("supporting_documents")]
+        skipped = len(questions) - len(scorable)
+        out_path = self.out / name
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"bank": bank, "budget": cfg.budget, "max_tokens": cfg.max_tokens, "config_hash": cfg.config_hash}
+        kept, partial = {}, name + ".partial"
+        for f in (name, partial):
+            if self._done(f):
+                prev = json.loads((self.out / f).read_text())
+                if all(prev.get(k) == v for k, v in meta.items()):
+                    kept.update({r["id"]: r for r in prev["results"] if not r.get("error")})
+        if self._done(name) and all(q["id"] in kept for q in scorable):
+            prev = json.loads((self.out / name).read_text())
+            if all(prev.get(k) == v for k, v in meta.items()):
+                return
+        rows = []
+        for n, q in enumerate(scorable, 1):
+            if q["id"] in kept:
+                rows.append(kept[q["id"]])
+                continue
+            t0, s0 = time.monotonic(), now()
+            try:
+                facts_resp = self.bench.recall(bank, q["question"], budget=cfg.budget, max_tokens=cfg.max_tokens,
+                                               types=["world", "experience"])
+                obs_resp = self.bench.recall(bank, q["question"], budget=cfg.budget, max_tokens=cfg.max_tokens,
+                                             types=["world", "experience", "observation"], include_source_facts=True)
+                err = None
+            except RuntimeError as e:
+                facts_resp, obs_resp, err = {}, {}, str(e)[:300]
+            docs_facts = collapse_documents(facts_resp.get("results") or [])
+            docs_obs = collapse_documents(obs_resp.get("results") or [], obs_resp.get("source_facts"),
+                                          include_observations=True)
+            rows.append({
+                "id": q["id"], "kind": q.get("kind"), "type": q.get("type"), "question": q["question"],
+                "supporting_documents": list(q.get("supporting_documents") or []),
+                "started": s0, "ended": now(), "seconds": round(time.monotonic() - t0, 3),
+                "documents": docs_facts, "documents_with_observations": docs_obs,
+                "source_facts_truncated": bool(obs_resp.get("source_facts_truncated", False)),
+                "error": err,
+            })
+            self.log(f"[{n}/{len(scorable)}] {q['id']} {rows[-1]['seconds']:6.3f}s docs={len(docs_facts)} {err or ''}")
+            self._save(partial, {**meta, "skipped_unanswerable": skipped, "results": rows})
+        self._save(name, {**meta, "skipped_unanswerable": skipped, "results": rows})
+        (self.out / partial).unlink(missing_ok=True)
+
 
 class Bench:
     """The bench container's HTTP API plus `hindsight-admin` export/import through docker."""
@@ -293,3 +381,53 @@ class Bench:
     def reflect(self, bank: str, query: str, budget: str = "low") -> dict:
         return self._call("POST", self._bank(bank) + "/reflect",
                           {"query": query, "budget": budget, "include": {"facts": {}, "tool_calls": {}}}, timeout=600)
+
+    def recall(self, bank: str, query: str, *, budget: str = "mid", max_tokens: int = 16000,
+               types: list[str] | None = None, include_source_facts: bool = False) -> dict:
+        include: dict = {"entities": None}
+        if include_source_facts:
+            include["source_facts"] = {"max_tokens": -1}
+        body: dict = {"query": query, "budget": budget, "max_tokens": max_tokens, "include": include}
+        if types is not None:
+            body["types"] = types
+        return self._call("POST", self._bank(bank) + "/memories/recall", body, timeout=180)
+
+    def _docker_out(self, *args: str) -> str:
+        r = subprocess.run(["docker", *args], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"docker {' '.join(args[:3])}: {r.stderr.strip()[:300]}")
+        return r.stdout
+
+    def container_env(self) -> dict[str, str]:
+        """Effective HINDSIGHT_API_* environment inside the running bench container."""
+        out = self._docker_out("exec", self.container, "env")
+        env = {}
+        for line in out.splitlines():
+            if line.startswith("HINDSIGHT_API_") and "=" in line:
+                k, v = line.split("=", 1)
+                env[k] = v
+        return env
+
+    def verify_recall_isolation(self, expected_volume: str | None = None) -> dict[str, str]:
+        """Confirm the running bench container is zero-LLM (global + all per-role providers = none)
+        and mounted on `expected_volume` when given, before importing snapshots."""
+        env = self.container_env()
+        required = ["HINDSIGHT_API_LLM_PROVIDER", *(f"HINDSIGHT_API_{r}_LLM_PROVIDER" for r in RECALL_ROLES)]
+        bad = {k: env.get(k) for k in required if env.get(k) != "none"}
+        if bad:
+            raise RuntimeError(f"{self.container} is not isolated for zero-LLM recall: {bad}")
+        if expected_volume:
+            mounts = self._docker_out("inspect", "-f", "{{range .Mounts}}{{.Name}} {{end}}", self.container).split()
+            if expected_volume not in mounts:
+                raise RuntimeError(f"{self.container} is mounted on {mounts}, expected volume {expected_volume}")
+        return env
+
+    def recall_env_hash(self, budget: str = "mid", max_tokens: int = 16000) -> str:
+        """Hash of the bench's effective embedder/reranker/recall env + query budget."""
+        env = self.container_env()
+        relevant = sorted(
+            f"{k}={v}" for k, v in env.items()
+            if k.startswith(("HINDSIGHT_API_EMBEDDINGS_", "HINDSIGHT_API_RERANKER_", "HINDSIGHT_API_RECALL_"))
+        )
+        payload = f"{budget}\n{max_tokens}\n" + "\n".join(relevant)
+        return hashlib.sha256(payload.encode()).hexdigest()[:8]
