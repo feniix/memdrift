@@ -1,4 +1,4 @@
-# project-c
+# memdrift
 
 A self-hosted Hindsight memory server for coding agents, and the benches that decide how it is
 configured. Hindsight's own terms are used as Hindsight defines them; the evaluation terms are
@@ -28,6 +28,11 @@ _Avoid_: page (on its own), doc
 The step that turns new facts into created, updated or deleted observations.
 _Avoid_: merge, dedup
 
+**Recall**:
+Hindsight's retrieval step: returning ranked facts and observations for a query using semantic,
+keyword, graph and temporal search plus reranking. Distinct from nugget recall.
+_Avoid_: search, retrieval (when naming the Hindsight stage), nugget recall
+
 **Refresh**:
 The rewrite of a mental model or knowledge page after its scope has learned something new.
 _Avoid_: regeneration, rebuild
@@ -55,9 +60,14 @@ reused by every later evaluation on that version.
 _Avoid_: incumbent, control, reference (that is the nugget set)
 
 **Stage**:
-One step of the memory pipeline that a configuration can change: retain, consolidation, refresh
-or reflect.
+One step of the memory pipeline that a configuration can change: retain, recall, consolidation,
+refresh or reflect.
 _Avoid_: phase, role (except for the model-per-role setting)
+
+**Screen**:
+A fixed, stratified subset of a corpus version used to reject clearly worse configurations cheaply
+before a full run. A screen can reject a configuration, never recommend one on its own.
+_Avoid_: smoke test, mini corpus, quick eval
 
 **Isolated run**:
 A run of one stage on the baseline's archived inputs to that stage, so any difference belongs to
@@ -93,6 +103,11 @@ _Avoid_: answer key, gold list
 One unit of information the reference says a good output should contain, rated vital or okay.
 _Avoid_: key item, SCU, proposition
 
+**Nugget recall**:
+The share of reference nuggets covered by an output (facts, observations, knowledge pages or
+answers), weighted by importance. An evaluation measure, distinct from Hindsight's recall stage.
+_Avoid_: recall (on its own)
+
 **Claim**:
 One atomic assertion taken from an observation, knowledge page, mental model or reflect answer
 for scoring.
@@ -113,3 +128,8 @@ _Avoid_: undated fact, unanchored claim
 A fact that reports an earlier state as the outcome when the same document later records a
 different one.
 _Avoid_: in-document staleness
+
+**Trap**:
+A pre-authored specific falsehood on a probe or gold question that a configuration must not
+assert. Scored separately from coverage so a stored or asserted falsehood is never averaged away.
+_Avoid_: negative criterion, bait
