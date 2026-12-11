@@ -58,9 +58,13 @@ def load_prices(home: Path | None = None) -> dict[str, dict[str, float]]:
         return table
     for model, entry in (raw.get("models") or {}).items():
         if isinstance(entry, dict) and "in" in entry and "out" in entry:
-            p = {"in": float(entry["in"]), "out": float(entry["out"])}
-            if "cached" in entry:
-                p["cached"] = float(entry["cached"])
+            try:
+                p = {"in": float(entry["in"]), "out": float(entry["out"])}
+                if "cached" in entry:
+                    p["cached"] = float(entry["cached"])
+            except (TypeError, ValueError) as e:
+                print(f"warning: ignoring invalid price for {model!r} in {path}: {e}", file=sys.stderr)
+                continue
             table[model] = p
     return table
 

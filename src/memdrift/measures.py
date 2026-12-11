@@ -211,6 +211,8 @@ def _resolve_recalled_docs(obj, memory_to_docs: dict[str, set[str]], text_to_doc
                 docs |= matched
             else:
                 unresolved = True
+        elif "name" in obj and isinstance(obj.get("content"), str):
+            unresolved = True
         for k, v in obj.items():
             if k in ("document_id", "text"):
                 continue
