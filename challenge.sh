@@ -15,6 +15,8 @@
 #   RECALL_BUDGET=mid  recall mode: recall budget (default mid)
 #   RECALL_MAX_TOKENS=16000  recall mode: max_tokens (default 16000)
 #   BENCH_ENV='...'    optional newline-separated HINDSIGHT_API_* overrides (embedder, reranker, etc.)
+#   API_KEY_TARGET=... recall mode: target HINDSIGHT_API_* env var name for API_KEY_VAR (e.g. HINDSIGHT_API_EMBEDDINGS_API_KEY)
+#   RECALL_PAID_CAP=.. recall mode: required user-approved USD cap when BENCH_ENV names a remote/paid embedder or reranker
 #   BASE=run2          reflect/recall mode: which baseline run's banks/snapshots to use
 # Steps (each resumes when rerun): copy or create the challenger's own database volume
 # (hindsight-chal-NAME[-RUN]-db; baseline volumes are only read), start the bench on it, run the
@@ -26,11 +28,18 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export MEMDRIFT_HOME=${MEMDRIFT_HOME:-~/.local/state/memdrift}; D=$MEMDRIFT_HOME
 CONF=$HERE/challengers/$NAME.conf
 [ -f "$CONF" ] || { echo "no $CONF"; exit 2; }
-BASE=run2; BASE_URL=""; API_KEY_VAR=""; EXTRA_BODY=""
-RECALL_BUDGET=mid; RECALL_MAX_TOKENS=16000; BENCH_ENV=""
+BASE=run2; BASE_URL=""; API_KEY_VAR=""; API_KEY_TARGET=""; EXTRA_BODY=""
+RECALL_BUDGET=mid; RECALL_MAX_TOKENS=16000; BENCH_ENV=""; RECALL_PAID_CAP="${RECALL_PAID_CAP:-}"
 . "$CONF"
 if [ "$MODE" = recall ]; then
   MODEL=${MODEL:-none}
+  # Spend gate: remote/paid embedders or rerankers require an explicit user-approved cap (DESIGN §11).
+  remote_provider=$(printf '%s\n' "$BENCH_ENV" | grep -E '^HINDSIGHT_API_(EMBEDDINGS|RERANKER)_PROVIDER=' | cut -d= -f2 | grep -Ev '^(local|tei|rrf|none|)$' || true)
+  if [ -n "$remote_provider" ] && [ -z "$RECALL_PAID_CAP" ]; then
+    echo "$CONF: remote/paid embedder or reranker provider ($remote_provider) requires an approved spend cap."
+    echo "Show an estimate and set RECALL_PAID_CAP=<usd> in the environment after maintainer approval."
+    exit 2
+  fi
 else
   [ -n "${MODEL:-}" ] || { echo "$CONF: MODEL is required for MODE=$MODE"; exit 2; }
   [ -n "${PROVIDER:-}" ] || { echo "$CONF: PROVIDER is required for MODE=$MODE"; exit 2; }
@@ -54,6 +63,10 @@ ENVF=$OUT/provider.env
     [ -n "$EXTRA_BODY" ] && echo "HINDSIGHT_API_${r}_LLM_EXTRA_BODY=$EXTRA_BODY"
     [ -n "$API_KEY_VAR" ] && echo "HINDSIGHT_API_${r}_LLM_API_KEY=${!API_KEY_VAR:?$API_KEY_VAR is not set}"
   done
+  if [ "$MODE" = recall ] && [ -n "$API_KEY_VAR" ]; then
+    [ -n "$API_KEY_TARGET" ] || { echo "$CONF: API_KEY_TARGET is required when API_KEY_VAR is set in MODE=recall"; exit 2; }
+    echo "${API_KEY_TARGET}=${!API_KEY_VAR:?$API_KEY_VAR is not set}"
+  fi
   [ -n "$BENCH_ENV" ] && printf '%s\n' "$BENCH_ENV"
   true ) > "$ENVF"
 if grep -q ':8090' "$D/base.env" && ! ss -ltn | grep -q ':8090 '; then   # optional Codex proxy, for roles not under test
@@ -70,32 +83,31 @@ start() {  # start VOL: the bench on the challenger's volume, unless it already 
     docker exec hindsight-bench printenv "HINDSIGHT_API_${r}_LLM_PROVIDER" | grep -qx "$PROVIDER" \
       || { echo "bench did not take the $r provider"; exit 1; }
   done
+  if [ "$MODE" = recall ]; then
+    for k in HINDSIGHT_API_LLM_PROVIDER HINDSIGHT_API_RETAIN_LLM_PROVIDER HINDSIGHT_API_CONSOLIDATION_LLM_PROVIDER HINDSIGHT_API_REFLECT_LLM_PROVIDER HINDSIGHT_API_MENTAL_MODEL_REFRESH_LLM_PROVIDER; do
+      docker exec hindsight-bench printenv "$k" | grep -qx "none" \
+        || { echo "bench is not zero-LLM isolated: $k != none"; exit 1; }
+    done
+  fi
 }
 cd "$HERE"
 if [ "$MODE" = recall ]; then
-  if ! compgen -G "$D/score/baseline-v1/$BASE/recall/recall-*.json" >/dev/null; then
-    echo "baseline has no recall results at $D/score/baseline-v1/$BASE/recall/"
-    echo "run baseline recall first on its own volume:"
-    echo "  ROLE=RECALL WORKER=false VOL=hindsight-v1-$BASE-recall-db $HERE/bench/up.sh none && uv run python -u -m memdrift.build recall-only --base $BASE"
-    exit 1
-  fi
+  python3 - "$D/score/corpus-v1/live.json" "$D/score/baseline-v1/$BASE/recall" "$BASE" "$HERE" <<'PY'
+import json, sys
+from pathlib import Path
+live = json.loads(Path(sys.argv[1]).read_text())
+rdir, base, here = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+missing = [b.split("::")[-1] for b in sorted(live) if not (rdir / f"recall-{b.split('::')[-1]}.json").exists()]
+if missing:
+    print(f"baseline recall incomplete at {rdir}/ (missing banks: {', '.join(missing)})")
+    print("creating baseline recall data writes under baseline-v1/<BASE>/recall/ (run for run1 and run2 after maintainer approval):")
+    print(f"  ROLE=RECALL WORKER=false VOL=hindsight-v1-{base}-recall-db {here}/bench/up.sh none && uv run python -u -m memdrift.build recall-only --base {base}")
+    sys.exit(1)
+PY
   CFG_HASH=$(printf '%s\n%s\n%s\n' "$RECALL_BUDGET" "$RECALL_MAX_TOKENS" "$BENCH_ENV" | sha256sum | cut -c1-8)
   start "hindsight-chal-$NAME-recall-$CFG_HASH-db"
   uv run python -u -m memdrift.build recall-only --challenger "$NAME" --base "$BASE" \
     --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS" --recall-config-hash "$CFG_HASH"
-  rerrs=$(python3 - "$OUT/$BASE/recall" <<'PY'
-import json, sys
-from pathlib import Path
-n = e = 0
-for f in Path(sys.argv[1]).glob("recall-*.json"):
-    for r in json.loads(f.read_text()).get("results", []):
-        n += 1; e += bool(r.get("error"))
-print(f"{e} {n}")
-PY
-  )
-  set -- $rerrs
-  echo "recall queries: $2, failed: $1"
-  [ "$1" = 0 ] || [ "${ALLOW_FAILED:-0}" = 1 ] || { echo "rerun ./challenge.sh $NAME to retry failed recall queries, or set ALLOW_FAILED=1"; exit 1; }
   uv run python -u -m memdrift.build compare --challenger "$NAME"
   exit 0
 fi

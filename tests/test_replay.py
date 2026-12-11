@@ -2,7 +2,7 @@
 
 import json
 
-from memdrift.replay import Replay, retain_items, wait_idle
+from memdrift.replay import RecallConfig, Replay, retain_items, wait_idle
 
 DOCS = [
     {"bank": "coding-agent::x", "id": "conversation:b", "date": "2026-11-02T10:00:00+00:00", "text": "second",
@@ -190,7 +190,7 @@ def test_recall_skips_unanswerables_records_facts_and_observations_and_resumes(t
         {"id": "q2", "kind": "gold", "type": "multi-doc", "question": "Q2?", "supporting_documents": ["d1", "d2"]},
         {"id": "q3", "kind": "gold", "type": "unanswerable", "question": "Q3?", "supporting_documents": []},
     ]
-    r.recall("b", qs, "recall/recall-b.json", budget="mid", max_tokens=16000)
+    r.recall("b", qs, "recall/recall-b.json", RecallConfig(budget="mid", max_tokens=16000))
     saved = json.loads((tmp_path / "out" / "recall/recall-b.json").read_text())
     assert saved["skipped_unanswerable"] == 1
     assert [row["id"] for row in saved["results"]] == ["q1", "q2"]
@@ -200,15 +200,52 @@ def test_recall_skips_unanswerables_records_facts_and_observations_and_resumes(t
     assert saved["results"][1]["error"] == "503 unavailable"
 
     bench.fail, bench.calls = set(), []
-    r.recall("b", qs, "recall/recall-b.json", budget="mid", max_tokens=16000)
+    r.recall("b", qs, "recall/recall-b.json", RecallConfig(budget="mid", max_tokens=16000))
     assert [c[1] for c in bench.calls] == ["Q2?", "Q2?"]
     resumed = json.loads((tmp_path / "out" / "recall/recall-b.json").read_text())
     assert all(row["error"] is None for row in resumed["results"])
 
     # Changing config_hash or budget must invalidate the cached results and re-query everything.
     bench.calls = []
-    r.recall("b", qs, "recall/recall-b.json", budget="mid", max_tokens=16000, config_hash="newhash")
+    r.recall("b", qs, "recall/recall-b.json", RecallConfig(budget="mid", max_tokens=16000, config_hash="newhash"))
     assert [c[1] for c in bench.calls] == ["Q1?", "Q1?", "Q2?", "Q2?"]
+
+
+def test_run_recall_bank_imports_and_verifies_doc_and_observation_counts(tmp_path):
+    import pytest
+    from memdrift.build import run_recall_bank
+
+    class ImportBench(FakeBench):
+        def __init__(self, post_docs, post_obs):
+            super().__init__()
+            self.post_docs, self.post_obs = post_docs, post_obs
+            self.obs_count = 0
+
+        def import_bank(self, path, bank):
+            super().import_bank(path, bank)
+            self.docs = set(self.post_docs)
+            self.obs_count = self.post_obs
+
+        def stats(self, bank):
+            return {"total_observations": self.obs_count, "pending_consolidation": 0}
+
+    snap = tmp_path / "x-consolidated.zip"
+    snap.write_text("zip")
+    qs = [{"id": "q1", "question": "Q1?", "supporting_documents": ["d1"]}]
+    cfg = RecallConfig(budget="mid", max_tokens=16000, config_hash="abc12345")
+
+    # Incomplete import (missing observations) must fail loudly.
+    bad = ImportBench(["d1", "d2"], post_obs=1)
+    with pytest.raises(SystemExit, match="incomplete import"):
+        run_recall_bank(bad, tmp_path / "out1", "coding-agent::x", "v1-run2-recall-abc12345::x", snap, 2, 3, qs, cfg)
+
+    # Complete import succeeds, and a second call skips re-importing.
+    good = ImportBench(["d1", "d2"], post_obs=3)
+    run_recall_bank(good, tmp_path / "out2", "coding-agent::x", "v1-run2-recall-abc12345::x", snap, 2, 3, qs, cfg)
+    assert any(c[0] == "import" for c in good.calls)
+    good.calls.clear()
+    run_recall_bank(good, tmp_path / "out2", "coding-agent::x", "v1-run2-recall-abc12345::x", snap, 2, 3, qs, cfg)
+    assert not any(c[0] == "import" for c in good.calls)
 
 
 def test_unmigrated_nugget_recall_guard_and_dry_run_migration(tmp_path):
@@ -221,6 +258,12 @@ def test_unmigrated_nugget_recall_guard_and_dry_run_migration(tmp_path):
 
     with pytest.raises(SystemExit, match="migrate-nugget-recall"):
         _check_unmigrated_nugget_recall(tmp_path / "score-v1" / "stage-labels-v2" / "labels")
+
+    # Guard must still fail even if a partial nugget_recall/ directory also exists beside recall/.
+    (legacy.parent / "nugget_recall").mkdir()
+    with pytest.raises(SystemExit, match="migrate-nugget-recall"):
+        _check_unmigrated_nugget_recall(tmp_path / "score-v1" / "stage-labels-v2" / "labels")
+    (legacy.parent / "nugget_recall").rmdir()
 
     class FakeCtx:
         root = tmp_path / "corpus-v1"

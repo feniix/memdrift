@@ -4,7 +4,6 @@ import math
 
 from memdrift.measures import (
     answer_measures,
-    collapse_documents,
     compare,
     fact_measures,
     noise_floor,
@@ -12,6 +11,7 @@ from memdrift.measures import (
     observation_measures,
     recall_ir_measures,
 )
+from memdrift.replay import collapse_documents
 
 NUGGETS = [{"id": "d#0", "importance": "vital"}, {"id": "d#1", "importance": "vital"}, {"id": "d#2", "importance": "okay"}]
 
@@ -110,7 +110,7 @@ def test_recall_ir_measures_match_hand_computed_trec_eval_values():
     assert m["documents_returned"] == 5
 
 
-def test_recall_ir_measures_distinguish_untruncated_mrr_and_empty_qrels():
+def test_recall_ir_measures_distinguish_untruncated_mrr_and_empty_supporting_documents():
     # Gold doc ranked 12th: @10 metrics are 0, untruncated MRR is 1/12.
     ranked = [f"d{i}" for i in range(1, 15)]
     m = recall_ir_measures(ranked, {"d12"}, k=10)
@@ -128,22 +128,36 @@ def test_compare_treats_recall_documents_returned_as_count():
     assert r["recall.documents_returned"]["verdict"] == "count"
 
 
-def test_compare_keeps_secondary_and_recall_obs_out_of_holm_and_checks_margins():
-    units = {f"q{i}": 0.80 for i in range(30)}
+def test_compare_uses_clustered_non_inferiority_and_keeps_secondary_out_of_holm():
+    # Non-constant diffs across 5 bank clusters so bootstrap SE > 0 and clustering matters.
+    banks = [f"bank-{i % 5}" for i in range(30)]
+    clusters = {f"q{i}": banks[i] for i in range(30)}
+    # ndcg_at_10: small +/- noise centered near -0.005 (well within 0.03 margin)
+    ndcg_base = {f"q{i}": 0.80 for i in range(30)}
+    ndcg_chal = {f"q{i}": 0.80 + (-0.01 if i % 5 < 3 else 0.005) for i in range(30)}
+    # recall_at_10: one bank drops sharply (-0.25), dragging clustered lower bound below -0.05
+    rec_base = {f"q{i}": 0.85 for i in range(30)}
+    rec_chal = {f"q{i}": 0.60 if i % 5 == 0 else 0.84 for i in range(30)}
     base = {
-        ("run2", "recall", "ndcg_at_10"): dict(units),
-        ("run2", "recall", "recall_at_10"): dict(units),
-        ("run2", "recall", "mrr"): dict(units),
-        ("run2", "recall_obs", "ndcg_at_10"): dict(units),
+        ("run2", "recall", "ndcg_at_10"): ndcg_base,
+        ("run2", "recall", "recall_at_10"): rec_base,
+        ("run2", "recall", "mrr"): ndcg_base,
+        ("run2", "recall", "obs_ndcg_at_10"): ndcg_base,
     }
     chal = {
-        ("run2", "recall", "ndcg_at_10"): {k: 0.79 for k in units},   # -0.01: within 0.03 margin
-        ("run2", "recall", "recall_at_10"): {k: 0.70 for k in units}, # -0.10: fails 0.05 margin
-        ("run2", "recall", "mrr"): {k: 0.50 for k in units},          # secondary: outside Holm
-        ("run2", "recall_obs", "ndcg_at_10"): {k: 0.50 for k in units},  # diagnostic: outside Holm
+        ("run2", "recall", "ndcg_at_10"): ndcg_chal,
+        ("run2", "recall", "recall_at_10"): rec_chal,
+        ("run2", "recall", "mrr"): {k: 0.50 for k in ndcg_base},
+        ("run2", "recall", "obs_ndcg_at_10"): {k: 0.50 for k in ndcg_base},
     }
-    r = compare(base, chal)
-    assert r["recall.ndcg_at_10"]["margin"] == 0.03 and r["recall.ndcg_at_10"]["within_margin"] is True
-    assert r["recall.recall_at_10"]["margin"] == 0.05 and r["recall.recall_at_10"]["within_margin"] is False
+    r = compare(base, chal, clusters=clusters)
+    assert r["recall.ndcg_at_10"]["margin"] == 0.03
+    assert r["recall.ndcg_at_10"]["n_clusters"] == 5
+    assert r["recall.ndcg_at_10"]["within_margin"] is True
+    assert r["recall.ndcg_at_10"]["lower"] > -0.03
+    assert r["recall.recall_at_10"]["margin"] == 0.05
+    assert r["recall.recall_at_10"]["n_clusters"] == 5
+    assert r["recall.recall_at_10"]["within_margin"] is False
+    assert r["recall.recall_at_10"]["lower"] < -0.05
     assert r["recall.mrr"]["p_holm"] is None and r["recall.mrr"]["verdict"] == "secondary"
-    assert r["recall_obs.ndcg_at_10"]["p_holm"] is None and r["recall_obs.ndcg_at_10"]["verdict"] == "diagnostic"
+    assert r["recall.obs_ndcg_at_10"]["p_holm"] is None and r["recall.obs_ndcg_at_10"]["verdict"] == "diagnostic"
