@@ -43,6 +43,7 @@ Noise floor (phase 5, Claude on the subscription, no Gemini):
 Challengers (challenge.sh runs these in order):
   replay --challenger NAME --run runN     full replay under the challenger's configuration
   reflect-only --challenger NAME --base runN   isolated reflect on baseline runN's banks
+  recall-only [--challenger NAME] --base runN  isolated zero-LLM recall on baseline runN's consolidated snapshots
   score --challenger NAME                 Claude labels the challenger's outputs
   compare --challenger NAME               paired comparison with the baseline -> ../challengers/NAME/score/<rubric>/compare.{json,md}
 
@@ -93,7 +94,7 @@ AUDIT_RECALL_DOCS = 8
 
 # Token assumptions for estimates (chars/4 per token; output includes thinking).
 WRITER_MODEL = "gemini-4-hydrogen"  # 12-07 test: neon-medium quality (40/41 vital nuggets) at under half neon's price
-OUT_TOKENS = {"facts": 9000, "observations": 9000, "recall": 4000, "answer": 5000, "page": 8000,  # guesses, thinking included
+OUT_TOKENS = {"facts": 9000, "observations": 9000, "nugget_recall": 4000, "answer": 5000, "page": 8000,  # guesses, thinking included
               "propose": 2000, "writer_high": 8000, "merge": 9000, "link": 800, "questions": 9000, "probe": 11000}  # probe: measured 12-07, high thinking at temperature 1.0
 
 
@@ -810,11 +811,11 @@ def pilot_jobs(ctx: Ctx, full: bool = False, fact_batch: int = labels.FACT_BATCH
             if not vital:
                 continue
             if not obs:  # nothing to find the nuggets in: all absent, no call
-                jobs.append({"key": f"{run}/recall/{safe(did)}", "stage": "recall", "chars": 0,
+                jobs.append({"key": f"{run}/nugget_recall/{safe(did)}", "stage": "nugget_recall", "chars": 0,
                              "run": lambda j, vital=vital: [{"id": n["id"], "present": "absent", "rationale": "no observations cite this document", "missing": False} for n in vital]})
                 continue
-            jobs.append({"key": f"{run}/recall/{safe(did)}", "stage": "recall", "chars": sum(len(o["text"]) for o in obs) + sum(len(n["text"]) for n in vital),
-                         "run": lambda j, vital=vital, obs=obs, key=f"{run}/recall/{did}": labels.label_recall(vital, [o["text"] for o in obs], j, label=key)})
+            jobs.append({"key": f"{run}/nugget_recall/{safe(did)}", "stage": "nugget_recall", "chars": sum(len(o["text"]) for o in obs) + sum(len(n["text"]) for n in vital),
+                         "run": lambda j, vital=vital, obs=obs, key=f"{run}/nugget_recall/{did}": labels.label_nugget_recall(vital, [o["text"] for o in obs], j, label=key)})
         for bank, byid in sorted(bank_obs.items()):
             obs = [byid[i] for i in sorted(byid)]
             chg = pilot.changes_for(I["histories"], bank)
@@ -851,7 +852,7 @@ def pilot_jobs(ctx: Ctx, full: bool = False, fact_batch: int = labels.FACT_BATCH
 
 PILOT_FIELDS = {"facts": ["support", "missed_change", "untimed_state", "standalone", "in_mission", "matches"],
                 "observations": ["wrong_merge", "attribution", "outdated"],
-                "recall": ["present"], "answer": ["grade", "outdated"], "answer_nugget": ["present"],
+                "nugget_recall": ["present"], "answer": ["grade", "outdated"], "answer_nugget": ["present"],
                 "page": ["outdated"], "page_part": ["coverage"]}
 _WORST = {"supported": 0, "partly": 1, "unsupported": 2}
 
@@ -864,7 +865,7 @@ def _items(stage: str, key: str, labs) -> dict[str, list[dict]]:
     """One unit's labels as comparable items, by comparison set. Items a judge lost (no label) are
     marked missing and left out of agreement; the report counts them."""
     run = key.split("/")[0]
-    if stage in ("facts", "recall"):
+    if stage in ("facts", "nugget_recall"):
         return {stage: [{**x, "id": f"{run}|{x['id']}", "matches": json.dumps(x.get("matches", []))} for x in labs]}
     if stage == "observations":
         return {stage: [{"id": f"{run}|{x['id']}", "missing": x.get("missing", False), "wrong_merge": x.get("wrong_merge"),
@@ -933,7 +934,7 @@ def step_pilot(ctx: Ctx) -> None:
 
 
 SPOT_LABELS = [("facts", "support", 5), ("facts", "missed_change", 3), ("facts", "in_mission", 3), ("facts", "matches", 4),
-               ("observations", "attribution", 7), ("observations", "outdated", 3), ("recall", "present", 3),
+               ("observations", "attribution", 7), ("observations", "outdated", 3), ("nugget_recall", "present", 3),
                ("answer_nugget", "present", 2)]
 
 
@@ -1019,11 +1020,11 @@ def step_spot_labels(ctx: Ctx) -> None:
                     items.append({"id": str(k), "label": "observations.outdated", "gemini": gl, "claude": cl,
                                   "text": f"OBSERVATION: {o['text']}\n\nKNOWN CHANGES:\n{labels.change_lines(chg)}",
                                   "ask": "Does it state an EARLIER state of a known change as current?", "options": ["yes", "no"]})
-            elif stage == "recall":
+            elif stage == "nugget_recall":
                 did = next(i for i in bank_of if pilot.safe_name(i) == k[1])
                 obs = pilot.observations_for(snap(run, bank_of[did], "consolidated"), did)
                 ranked = sorted(obs, key=lambda o: -len(set(o["text"].lower().split()) & set(nug[k[2]]["text"].lower().split())))[:4]
-                items.append({"id": str(k), "label": "recall.present", "gemini": g[k]["present"], "claude": c[k]["present"],
+                items.append({"id": str(k), "label": "nugget_recall.present", "gemini": g[k]["present"], "claude": c[k]["present"],
                               "text": f"NUGGET: {nug[k[2]]['text']}\n\nCLOSEST OBSERVATIONS (of {len(obs)}):\n" + "\n".join(f"- {o['text']}" for o in ranked),
                               "ask": "Do the observations state the nugget (dates/hashes may be missing)?", "options": ["full", "partial", "absent"]})
             else:
@@ -1110,8 +1111,16 @@ def unit_measures(ctx: Ctx, name: str | None = None) -> dict:
                 mine = [obs[o["id"]] for o in pilot.observations_for(snaps[b], d) if o["id"] in obs]
                 if mine:
                     put(run, "observations", d, measures.observation_measures(mine))
-        for f in (lab / run / "recall").glob("*.json"):
-            put(run, "recall", safe_doc[f.stem][1], measures.recall_measures(load(f)["labels"]))
+        for f in (lab / run / "nugget_recall").glob("*.json"):
+            put(run, "nugget_recall", safe_doc[f.stem][1], measures.nugget_recall_measures(load(f)["labels"]))
+        for f in (base / run / "recall").glob("recall-*.json"):
+            for row in load(f).get("results", []):
+                if row.get("error"):
+                    continue
+                gold = row.get("supporting_documents") or []
+                put(run, "recall", row["id"], measures.recall_ir_measures(row.get("documents") or [], gold))
+                put(run, "recall_obs", row["id"],
+                    measures.recall_ir_measures(row.get("documents_with_observations") or [], gold))
         for f in (lab / run / "answer").glob("*.json"):
             a = load(f)["labels"]
             q = I["questions"].get(a["id"], {})
@@ -1177,6 +1186,31 @@ def step_reflect_only(ctx: Ctx, name: str, base: str) -> None:
     _parallel(one, sorted(live), workers=5)
     print(f"reflect-only {name} on {base} done")
 
+
+def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mid", max_tokens: int = 16000) -> None:
+    """Isolated zero-LLM Recall stage (ADR 0002): imports each bank's archived consolidated snapshot
+    from baseline `base` into a fresh bench bank (re-embedding with the bench's configured embedder
+    under HINDSIGHT_API_LLM_PROVIDER=none), then queries all scorable answerable questions."""
+    live = load(ctx.root / "live.json")
+    qs = load(ctx.root / "questions/confirmed.json")
+    snap_dir = ctx.root.parent / "baseline-v1" / base / "snapshots"
+    out = _source(ctx, name or None)[0] / base
+    bench = replay.Bench()
+    r = replay.Replay(bench, out)
+    for b in sorted(live):
+        sb = replay.short(b)
+        target = f"v1-{base}-recall::{sb}"
+        if not bench.documents(target):
+            snap = snap_dir / f"{sb}-consolidated.zip"
+            if not snap.exists():
+                raise SystemExit(f"missing consolidated snapshot {snap}")
+            print(f"== import {snap.name} -> {target}", flush=True)
+            bench.import_bank(snap, target)
+        print(f"== recall {b} -> {target} (budget={budget}, max_tokens={max_tokens})", flush=True)
+        r.recall(target, [dict(q) for q in qs if q["bank"] == b], f"recall/recall-{sb}.json",
+                 budget=budget, max_tokens=max_tokens)
+    print(f"recall-only {name or 'baseline'} on {base} done -> {out / 'recall'}")
+
 # --------------------------------------------------------------------------------------- main
 
 PAID = {"pilot": step_pilot, "propose": step_propose, "reference": step_reference, "questions": step_questions, "probes": step_probes}
@@ -1190,7 +1224,9 @@ def main(argv=None) -> None:
     ap.add_argument("--estimate", action="store_true", help="print the estimate for a paid step and stop")
     ap.add_argument("--pilot", type=int, default=0, help="reference only: run on N documents spread over the lengths")
     ap.add_argument("--run", default="pilot", help="replay only: run name (pilot, run1, run2)")
-    ap.add_argument("--base", default="run2", help="reflect-only: baseline run whose banks are answered on")
+    ap.add_argument("--base", default="run2", help="reflect-only / recall-only: baseline run whose banks/snapshots are used")
+    ap.add_argument("--recall-budget", default="mid", help="recall-only: recall budget (default mid)")
+    ap.add_argument("--recall-max-tokens", type=int, default=16000, help="recall-only: recall max_tokens (default 16000)")
     ap.add_argument("--challenger", default="", help="replay / reflect-only / score / compare: challenger name "
                                                      "(outputs under ../challengers/NAME)")
     ap.add_argument("--banks", default="", help="replay only: comma-separated bank short names (default all)")
@@ -1241,6 +1277,8 @@ def main(argv=None) -> None:
                     _source(ctx, a.challenger)[0] if a.challenger else None)
     elif s == "reflect-only":
         step_reflect_only(ctx, a.challenger, a.base)
+    elif s == "recall-only":
+        step_recall_only(ctx, a.challenger or None, a.base, budget=a.recall_budget, max_tokens=a.recall_max_tokens)
     elif s == "score":
         step_score(ctx, a.challenger or None)
     elif s == "compare":

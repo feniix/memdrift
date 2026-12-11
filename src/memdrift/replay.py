@@ -25,6 +25,8 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from .measures import collapse_documents
+
 ITEM_FIELDS = ("context", "metadata", "tags", "observation_scopes", "strategy")
 # Config keys that change what a replay produces: a bank created without them is not production's.
 VITAL_CONFIG = ("retain_", "consolidation_", "observations_", "enable_", "reflect_", "mental_model_", "entit")
@@ -191,6 +193,51 @@ class Replay:
         self._save(name, {"bank": bank, "budget": self.budget, "answers": rows})
         (self.out / partial).unlink(missing_ok=True)
 
+    def recall(self, bank: str, questions: list[dict], name: str, *, budget: str = "mid",
+               max_tokens: int = 16000) -> None:
+        """Isolated zero-LLM Recall stage (ADR 0002): queries every answerable question with
+        supporting_documents (skipping unanswerables), recording facts-only and observation-expanded
+        document rankings. Resumable via `.partial`."""
+        scorable = [q for q in questions if q.get("supporting_documents")]
+        skipped = len(questions) - len(scorable)
+        out_path = self.out / name
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        kept, partial = {}, name + ".partial"
+        for f in (name, partial):
+            if self._done(f):
+                kept.update({r["id"]: r for r in json.loads((self.out / f).read_text())["results"] if not r.get("error")})
+        if self._done(name) and all(q["id"] in kept for q in scorable):
+            return
+        rows = []
+        for n, q in enumerate(scorable, 1):
+            if q["id"] in kept:
+                rows.append(kept[q["id"]])
+                continue
+            t0, s0 = time.monotonic(), now()
+            try:
+                facts_resp = self.bench.recall(bank, q["question"], budget=budget, max_tokens=max_tokens,
+                                               types=["world", "experience"])
+                obs_resp = self.bench.recall(bank, q["question"], budget=budget, max_tokens=max_tokens,
+                                             types=["world", "experience", "observation"], include_source_facts=True)
+                err = None
+            except RuntimeError as e:
+                facts_resp, obs_resp, err = {}, {}, str(e)[:300]
+            docs_facts = collapse_documents(facts_resp.get("results") or [])
+            docs_obs = collapse_documents(obs_resp.get("results") or [], obs_resp.get("source_facts"),
+                                          include_observations=True)
+            rows.append({
+                "id": q["id"], "kind": q.get("kind"), "type": q.get("type"), "question": q["question"],
+                "supporting_documents": list(q.get("supporting_documents") or []),
+                "started": s0, "ended": now(), "seconds": round(time.monotonic() - t0, 3),
+                "documents": docs_facts, "documents_with_observations": docs_obs, "error": err,
+            })
+            self.log(f"[{n}/{len(scorable)}] {q['id']} {rows[-1]['seconds']:6.3f}s docs={len(docs_facts)} {err or ''}")
+            self._save(partial, {"bank": bank, "budget": budget, "max_tokens": max_tokens,
+                                 "skipped_unanswerable": skipped, "results": rows})
+        self._save(name, {"bank": bank, "budget": budget, "max_tokens": max_tokens,
+                          "skipped_unanswerable": skipped, "results": rows})
+        (self.out / partial).unlink(missing_ok=True)
+
 
 class Bench:
     """The bench container's HTTP API plus `hindsight-admin` export/import through docker."""
@@ -293,3 +340,13 @@ class Bench:
     def reflect(self, bank: str, query: str, budget: str = "low") -> dict:
         return self._call("POST", self._bank(bank) + "/reflect",
                           {"query": query, "budget": budget, "include": {"facts": {}, "tool_calls": {}}}, timeout=600)
+
+    def recall(self, bank: str, query: str, *, budget: str = "mid", max_tokens: int = 16000,
+               types: list[str] | None = None, include_source_facts: bool = False) -> dict:
+        include: dict = {"entities": None}
+        if include_source_facts:
+            include["source_facts"] = {}
+        body: dict = {"query": query, "budget": budget, "max_tokens": max_tokens, "include": include}
+        if types is not None:
+            body["types"] = types
+        return self._call("POST", self._bank(bank) + "/memories/recall", body, timeout=180)

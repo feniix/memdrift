@@ -68,6 +68,18 @@ class FakeBench:
         self.calls.append(("reflect", query))
         return {"text": "answer", "based_on": {"memories": [{"type": "observation"}]}}
 
+    def recall(self, bank, query, *, budget="mid", max_tokens=16000, types=None, include_source_facts=False):
+        self.calls.append(("recall", query, tuple(types or ()), include_source_facts))
+        if include_source_facts:
+            return {
+                "results": [
+                    {"id": "o1", "type": "observation", "source_fact_ids": ["sf1"]},
+                    {"id": "f1", "type": "world", "document_id": "d1"},
+                ],
+                "source_facts": {"sf1": {"document_id": "d2"}},
+            }
+        return {"results": [{"id": "f1", "type": "world", "document_id": "d1"}]}
+
 
 def run(tmp_path, bench, **kw):
     r = Replay(bench, tmp_path / "out", sleep=lambda s: None, **kw)
@@ -159,3 +171,34 @@ def test_reflect_keeps_the_answers_given_before_an_interruption(tmp_path):
     bench = FakeBench()
     Replay(bench, tmp_path / "out", sleep=lambda s: None).reflect("b", qs, "reflect-b.json")
     assert bench.calls == [("reflect", "Q3?")]
+
+
+def test_recall_skips_unanswerables_records_facts_and_observations_and_resumes(tmp_path):
+    class FlakyRecall(FakeBench):
+        fail = {"Q2?"}
+
+        def recall(self, bank, query, **kw):
+            if query in self.fail:
+                raise RuntimeError("503 unavailable")
+            return super().recall(bank, query, **kw)
+
+    bench = FlakyRecall()
+    r = Replay(bench, tmp_path / "out", sleep=lambda s: None)
+    qs = [
+        {"id": "q1", "kind": "gold", "type": "identifier", "question": "Q1?", "supporting_documents": ["d1"]},
+        {"id": "q2", "kind": "gold", "type": "multi-doc", "question": "Q2?", "supporting_documents": ["d1", "d2"]},
+        {"id": "q3", "kind": "gold", "type": "unanswerable", "question": "Q3?", "supporting_documents": []},
+    ]
+    r.recall("b", qs, "recall/recall-b.json", budget="mid", max_tokens=16000)
+    saved = json.loads((tmp_path / "out" / "recall/recall-b.json").read_text())
+    assert saved["skipped_unanswerable"] == 1
+    assert [row["id"] for row in saved["results"]] == ["q1", "q2"]
+    assert saved["results"][0]["documents"] == ["d1"]
+    assert saved["results"][0]["documents_with_observations"] == ["d2", "d1"]
+    assert saved["results"][1]["error"] == "503 unavailable"
+
+    bench.fail, bench.calls = set(), []
+    r.recall("b", qs, "recall/recall-b.json", budget="mid", max_tokens=16000)
+    assert [c[1] for c in bench.calls] == ["Q2?", "Q2?"]
+    resumed = json.loads((tmp_path / "out" / "recall/recall-b.json").read_text())
+    assert all(row["error"] is None for row in resumed["results"])

@@ -3,6 +3,7 @@ noise floor between two runs of the same configuration (§9)."""
 
 from __future__ import annotations
 
+import math
 import statistics
 
 from . import stats
@@ -42,9 +43,66 @@ def observation_measures(observations: list[dict]) -> dict:
             "wrong_merge": _rate(obs, lambda o: o.get("wrong_merge") == "yes")}
 
 
-def recall_measures(labels: list[dict]) -> dict:
+def nugget_recall_measures(labels: list[dict]) -> dict:
     ls = [x for x in labels if not x.get("missing")]
     return {"nugget_recall": sum(CREDIT.get(x["present"], 0.0) for x in ls) / len(ls) if ls else None}
+
+
+def collapse_documents(results: list[dict], source_facts: dict[str, dict] | None = None, *,
+                       include_observations: bool = False) -> list[str]:
+    """Unique document_ids in best-rank order. Facts map 1:1; observations (when enabled) expand to
+    all of their source facts' document_ids at the observation's rank (ADR 0002)."""
+    seen: set[str] = set()
+    ranked: list[str] = []
+    sf = source_facts or {}
+    for item in results:
+        ftype = item.get("type") or item.get("fact_type") or ""
+        if ftype == "observation":
+            if not include_observations:
+                continue
+            for fid in item.get("source_fact_ids") or []:
+                did = (sf.get(fid) or {}).get("document_id")
+                if did and did not in seen:
+                    seen.add(did)
+                    ranked.append(did)
+        else:
+            did = item.get("document_id")
+            if did and did not in seen:
+                seen.add(did)
+                ranked.append(did)
+    return ranked
+
+
+def recall_ir_measures(ranked_docs: list[str], gold_docs: set[str] | list[str], *, k: int = 10) -> dict:
+    """Deterministic pytrec_eval-aligned IR metrics for one answerable question (ADR 0002).
+
+    Linear gain for nDCG (grade / log2(rank + 1)), MAP@k divided by total relevant (map_cut),
+    untruncated MRR, and cutoff-free R-precision. Empty gold_docs returns None for every rate."""
+    gold = set(gold_docs)
+    if not gold:
+        return {"ndcg_at_10": None, "recall_at_10": None, "map_at_10": None, "mrr": None,
+                "hit_at_10": None, "r_precision": None, "documents_returned": len(ranked_docs)}
+    n_rel = len(gold)
+    dcg = 0.0
+    ap_sum = 0.0
+    hits_k = 0
+    for rank, did in enumerate(ranked_docs[:k], 1):
+        if did in gold:
+            hits_k += 1
+            dcg += 1.0 / math.log2(rank + 1)
+            ap_sum += hits_k / rank
+    idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, min(n_rel, k) + 1))
+    mrr = next((1.0 / rank for rank, did in enumerate(ranked_docs, 1) if did in gold), 0.0)
+    r_hits = sum(1 for did in ranked_docs[:n_rel] if did in gold)
+    return {
+        "ndcg_at_10": dcg / idcg if idcg else 0.0,
+        "recall_at_10": hits_k / n_rel,
+        "map_at_10": ap_sum / n_rel,
+        "mrr": mrr,
+        "hit_at_10": 1.0 if hits_k else 0.0,
+        "r_precision": r_hits / n_rel,
+        "documents_returned": len(ranked_docs),
+    }
 
 
 def answer_measures(a: dict, unanswerable: bool = False) -> dict:
@@ -85,7 +143,8 @@ def noise_floor(run1: dict, run2: dict) -> dict:
 
 LOWER_IS_BETTER = {"facts.hallucination", "facts.missed_change", "facts.untimed_state", "observations.outdated_claims",
                    "observations.wrong_merge", "answer.not_attempted", "page.contradicted", "page.outdated_claims"}
-COUNTS = {"facts.facts", "observations.observations", "page.claims"}  # reported, never judged better or worse
+COUNTS = {"facts.facts", "observations.observations", "page.claims",
+          "recall.documents_returned", "recall_obs.documents_returned"}  # reported, never judged better or worse
 
 
 def compare(base: dict, chal: dict, alpha: float = 0.05) -> dict:

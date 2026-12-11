@@ -1,6 +1,16 @@
 """Seam: measures from stage labels (DESIGN.md §5), per document / question / page."""
 
-from memdrift.measures import answer_measures, fact_measures, noise_floor, observation_measures, recall_measures
+import math
+
+from memdrift.measures import (
+    answer_measures,
+    collapse_documents,
+    fact_measures,
+    noise_floor,
+    nugget_recall_measures,
+    observation_measures,
+    recall_ir_measures,
+)
 
 NUGGETS = [{"id": "d#0", "importance": "vital"}, {"id": "d#1", "importance": "vital"}, {"id": "d#2", "importance": "okay"}]
 
@@ -24,8 +34,8 @@ def test_observation_measures_pool_claims():
     assert m["attribution_precision"] == 2 / 3 and m["outdated_claims"] == 1 / 3 and m["observations"] == 2
 
 
-def test_recall_measures_give_partial_half_credit():
-    assert recall_measures([{"present": "full"}, {"present": "partial"}, {"present": "absent"}, {"present": "full"}])["nugget_recall"] == 0.625
+def test_nugget_recall_measures_give_partial_half_credit():
+    assert nugget_recall_measures([{"present": "full"}, {"present": "partial"}, {"present": "absent"}, {"present": "full"}])["nugget_recall"] == 0.625
 
 
 def test_answer_strict_accuracy_fails_an_outdated_correct_answer():
@@ -73,3 +83,48 @@ def test_compare_reads_lower_as_better_for_error_rates():
     units = {f"d{i}": 0.3 for i in range(30)}
     r = compare({("run1", "facts", "hallucination"): units}, {("run1", "facts", "hallucination"): {k: 0.0 for k in units}})
     assert r["facts.hallucination"]["verdict"] == "better"
+
+
+def test_collapse_documents_dedups_facts_and_optionally_expands_observations():
+    results = [
+        {"id": "f1", "type": "world", "document_id": "d1"},
+        {"id": "f2", "type": "experience", "document_id": "d1"},  # duplicate doc: ignored
+        {"id": "o1", "type": "observation", "source_fact_ids": ["sf1", "sf2"]},
+        {"id": "f3", "type": "world", "document_id": "d2"},
+    ]
+    source_facts = {"sf1": {"document_id": "d3"}, "sf2": {"document_id": "d1"}}
+    assert collapse_documents(results) == ["d1", "d2"]
+    assert collapse_documents(results, source_facts, include_observations=True) == ["d1", "d3", "d2"]
+
+
+def test_recall_ir_measures_match_hand_computed_trec_eval_values():
+    # Two gold docs ("d2", "d4"); ranked hits at positions 2 and 4.
+    m = recall_ir_measures(["d1", "d2", "d3", "d4", "d5"], {"d2", "d4"}, k=10)
+    idcg = 1.0 / math.log2(2) + 1.0 / math.log2(3)
+    dcg = 1.0 / math.log2(3) + 1.0 / math.log2(5)
+    assert abs(m["ndcg_at_10"] - dcg / idcg) < 1e-12
+    assert m["recall_at_10"] == 1.0
+    assert abs(m["map_at_10"] - (1 / 2 + 2 / 4) / 2) < 1e-12
+    assert m["mrr"] == 0.5
+    assert m["hit_at_10"] == 1.0
+    assert m["r_precision"] == 0.5  # 1 hit in top R=2
+    assert m["documents_returned"] == 5
+
+
+def test_recall_ir_measures_distinguish_untruncated_mrr_and_empty_qrels():
+    # Gold doc ranked 12th: @10 metrics are 0, untruncated MRR is 1/12.
+    ranked = [f"d{i}" for i in range(1, 15)]
+    m = recall_ir_measures(ranked, {"d12"}, k=10)
+    assert m["ndcg_at_10"] == 0.0 and m["recall_at_10"] == 0.0 and m["hit_at_10"] == 0.0
+    assert abs(m["mrr"] - 1 / 12) < 1e-12
+    # Unanswerable question (no supporting_documents): all rates are None.
+    empty = recall_ir_measures(ranked, set(), k=10)
+    assert empty["ndcg_at_10"] is None and empty["recall_at_10"] is None and empty["documents_returned"] == 14
+
+
+def test_compare_treats_recall_documents_returned_as_count():
+    from memdrift.measures import compare
+    units = {f"q{i}": 10.0 for i in range(20)}
+    r = compare({("run2", "recall", "documents_returned"): units},
+                {("run2", "recall", "documents_returned"): {k: 12.0 for k in units}})
+    assert r["recall.documents_returned"]["verdict"] == "count"

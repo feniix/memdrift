@@ -214,7 +214,7 @@ RECALL_SCHEMA = {"type": "object", "properties": {"nuggets": {"type": "array", "
     "required": ["nugget", "rationale", "present", "observations"]}}}, "required": ["nuggets"]}
 
 
-def label_recall(nuggets: list[dict], texts: list[str], judge, label: str = "") -> list[dict]:
+def label_nugget_recall(nuggets: list[dict], texts: list[str], judge, label: str = "") -> list[dict]:
     """Which vital nuggets appear in some of the given texts (observations), per nugget."""
     obs = "\n".join(f"O{k + 1}: {t}" for k, t in enumerate(texts)) or "(none)"
     prompt = RECALL_PROMPT.format(nuggets=_nugget_lines(nuggets), observations=obs)

@@ -2,15 +2,20 @@
 # challenge.sh NAME [RUN...] — test one configuration against the frozen baseline (DESIGN.md §9, §12).
 # The benchmark (corpus v1, baseline runs, rubric stage-labels-v2, Claude scoring) never changes; a
 # challenger is only a config file, challengers/NAME.conf:
-#   MODE=reflect|all   reflect: isolated reflect on baseline BASE's finished banks (default run2)
-#                      all: full replay of every stage (RUN... default run1), worker on
-#   MODEL=...          model id
-#   PROVIDER=...       Hindsight provider (minimax, openai-codex, gemini, deepseek, ...)
-#   BASE_URL=...       provider endpoint (required unless PROVIDER=openai-codex)
+#   MODE=reflect|recall|all
+#                      reflect: isolated reflect on baseline BASE's finished banks (default run2)
+#                      recall:  isolated zero-LLM recall on baseline BASE's consolidated snapshots
+#                      all:     full replay of every stage (RUN... default run1), worker on
+#   MODEL=...          model id (not required for MODE=recall)
+#   PROVIDER=...       Hindsight provider (not required for MODE=recall)
+#   BASE_URL=...       provider endpoint (required unless PROVIDER=openai-codex or MODE=recall)
 #   API_KEY_VAR=...    name of the env var holding the key (the key itself never goes in the repo)
 #   EXTRA_BODY='{...}' optional JSON merged into every request (e.g. a thinking mode Hindsight
 #                      does not know a newer model needs)
-#   BASE=run2          reflect mode: which baseline run's banks to answer on
+#   RECALL_BUDGET=mid  recall mode: recall budget (default mid)
+#   RECALL_MAX_TOKENS=16000  recall mode: max_tokens (default 16000)
+#   BENCH_ENV='...'    optional newline-separated HINDSIGHT_API_* overrides (embedder, reranker, etc.)
+#   BASE=run2          reflect/recall mode: which baseline run's banks/snapshots to use
 # Steps (each resumes when rerun): copy or create the challenger's own database volume
 # (hindsight-chal-NAME[-RUN]-db; baseline volumes are only read), start the bench on it, run the
 # stages, Claude-score the outputs ($0 Gemini), compare with the baseline.
@@ -21,18 +26,22 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export MEMDRIFT_HOME=${MEMDRIFT_HOME:-~/.local/state/memdrift}; D=$MEMDRIFT_HOME
 CONF=$HERE/challengers/$NAME.conf
 [ -f "$CONF" ] || { echo "no $CONF"; exit 2; }
-BASE=run2; BASE_URL=""; API_KEY_VAR=""; EXTRA_BODY=""
+BASE=run2; MODEL="none"; PROVIDER=""; BASE_URL=""; API_KEY_VAR=""; EXTRA_BODY=""
+RECALL_BUDGET=mid; RECALL_MAX_TOKENS=16000; BENCH_ENV=""
 . "$CONF"
 # base.env may point every role at one endpoint (e.g. the Codex proxy), so any other provider must name its own.
-[ "$PROVIDER" = openai-codex ] || [ -n "$BASE_URL" ] || { echo "$CONF: BASE_URL is required for provider $PROVIDER"; exit 2; }
+if [ "$MODE" != recall ]; then
+  [ "$PROVIDER" = openai-codex ] || [ -n "$BASE_URL" ] || { echo "$CONF: BASE_URL is required for provider $PROVIDER"; exit 2; }
+fi
 OUT=$D/score/challengers/$NAME
 mkdir -p "$OUT"; cp "$CONF" "$OUT/challenger.conf"
 case "$MODE" in
   reflect) ROLES="REFLECT"; UPROLE=REFLECT; WORKER=false ;;
+  recall) ROLES=""; UPROLE=RECALL; WORKER=false ;;
   all) ROLES="RETAIN CONSOLIDATION REFLECT MENTAL_MODEL_REFRESH"; UPROLE=ALL; WORKER=true ;;
-  *) echo "MODE: reflect|all"; exit 2 ;;
+  *) echo "MODE: reflect|recall|all"; exit 2 ;;
 esac
-# Provider settings for the roles under test, in a private env file outside the repo.
+# Provider / bench settings for the roles under test, in a private env file outside the repo.
 ENVF=$OUT/provider.env
 ( umask 077
   for r in $ROLES; do
@@ -41,6 +50,7 @@ ENVF=$OUT/provider.env
     [ -n "$EXTRA_BODY" ] && echo "HINDSIGHT_API_${r}_LLM_EXTRA_BODY=$EXTRA_BODY"
     [ -n "$API_KEY_VAR" ] && echo "HINDSIGHT_API_${r}_LLM_API_KEY=${!API_KEY_VAR:?$API_KEY_VAR is not set}"
   done
+  [ -n "$BENCH_ENV" ] && printf '%s\n' "$BENCH_ENV"
   true ) > "$ENVF"
 if grep -q ':8090' "$D/base.env" && ! ss -ltn | grep -q ':8090 '; then   # optional Codex proxy, for roles not under test
   nohup python3 -I "$HERE/bench/codex_proxy.py" 8090 >> "$D/proxy.log" 2>&1 &
@@ -58,6 +68,13 @@ start() {  # start VOL: the bench on the challenger's volume, unless it already 
   done
 }
 cd "$HERE"
+if [ "$MODE" = recall ]; then
+  start "hindsight-chal-$NAME-recall-db"
+  uv run python -u -m memdrift.build recall-only --challenger "$NAME" --base "$BASE" \
+    --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS"
+  uv run python -u -m memdrift.build compare --challenger "$NAME"
+  exit 0
+fi
 if [ "$MODE" = reflect ]; then
   VOL=hindsight-chal-$NAME-db
   if ! docker volume inspect "$VOL" >/dev/null 2>&1; then

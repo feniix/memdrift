@@ -4,6 +4,7 @@
 #   ROLE=REFLECT (default)  reflect + page refresh run on MODEL
 #   ROLE=RETAIN             retain extraction runs on MODEL
 #   ROLE=CONSOLIDATION      consolidation runs on MODEL
+#   ROLE=RECALL             zero-LLM recall isolation (HINDSIGHT_API_LLM_PROVIDER=none)
 #   ROLE=ALL                every role runs on MODEL (full replay)
 #   WORKER=true             turn the worker on (consolidation); default off
 #   VOL=name                database volume (default memdrift-db)
@@ -20,12 +21,14 @@ case "$ROLE" in
   REFLECT) ROLES="REFLECT MENTAL_MODEL_REFRESH" ;;
   RETAIN) ROLES="RETAIN" ;;
   CONSOLIDATION) ROLES="CONSOLIDATION" ;;
+  RECALL) ROLES="" ;;
   ALL) ROLES="RETAIN CONSOLIDATION REFLECT MENTAL_MODEL_REFRESH" ;;
-  *) echo "ROLE: REFLECT|RETAIN|CONSOLIDATION|ALL"; exit 2 ;;
+  *) echo "ROLE: REFLECT|RETAIN|CONSOLIDATION|RECALL|ALL"; exit 2 ;;
 esac
 ENVS=()
 for r in $ROLES; do ENVS+=(-e "HINDSIGHT_API_${r}_LLM_MODEL=$MODEL"); done
 [ "$ROLE" = ALL ] && ENVS+=(-e "HINDSIGHT_API_LLM_MODEL=$MODEL")
+[ "$ROLE" = RECALL ] && ENVS+=(-e "HINDSIGHT_API_LLM_PROVIDER=none" -e "HINDSIGHT_API_LLM_MODEL=none")
 CMD="exec /app/start-all.sh"
 [ -d "$D/codex-auth" ] && CODEX_AUTH=${CODEX_AUTH:-$D/codex-auth}
 docker rm -f hindsight-bench >/dev/null 2>&1 || true
