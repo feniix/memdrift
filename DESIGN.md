@@ -10,6 +10,10 @@ Read with:
 - `bench/v131/RESEARCH.md`: full citations, each checked at its primary source.
 - `docs/adr/0001-archived-baseline-isolated-stages.md`: why the baseline is archived and stages
   are tested in isolation.
+- `docs/adr/0002-recall-stage-zero-llm-isolation.md`: why `recall` is a fifth stage isolated via
+  zero-LLM `export_bank`/`import_bank` and scored with deterministic IR metrics.
+- `docs/adr/0003-low-cost-evaluation-architecture.md`: tiered `screen` → `full` runs, 3-tier
+  scoring cascade (Code → Jev → ClaudeJudge + PPI), and `corpus-v2` cost bounds.
 
 The decisions below were settled with the maintainer on 2026-12-06.
 
@@ -642,6 +646,127 @@ PROVIDER, an optional BASE_URL, and API_KEY_VAR, the name of the env var that ho
    with the noise floor's detectable effect beside each measure.
 
 Each step resumes when rerun. Outputs go to `score/challengers/NAME/`.
+
+---
+
+## Revision (2026-12-10): Recall stage, trace capture, Traps, and low-cost evaluation
+
+Informed by reviewing `hindsight-system-evals` and by `corpus-v1` spend (70M replay tokens per run,
+$119.80 Gemini reference build, 2,225 Claude scoring calls), the framework adds four mechanisms
+while keeping `corpus-v1` and `stage-labels-v2` frozen. Everything below is planned work to be
+implemented in Step 2 (non-breaking `corpus-v1` code) and Step 3 (`corpus-v2`).
+
+### Relationship to `hindsight-system-evals`
+
+**Strict separation + selective borrowing.** `hindsight-system-evals` is Hindsight's engine
+capability and regression suite (synthetic/frozen cases, pass rates + `trap_count == 0`). `memdrift`
+stays an operator's configuration-decision framework on real project banks (archived baselines,
+noise floor, paired permutation tests, Holm correction). `memdrift` does not wrap or invoke
+`hindsight-system-evals`; it borrows specific mechanisms that strengthen real-bank evaluation.
+
+### 1. Recall as a fifth Stage (`ADR 0002`)
+
+`recall` is promoted to a first-class **Stage** (`retain`, `recall`, `consolidation`, `refresh`,
+`reflect`) so embedder and reranker configurations can be evaluated without LLM reasoning noise or
+token cost.
+
+- **Isolation:** Baseline banks will be exported via `export_bank` (which strips `embedding` and
+  `search_vector` in Hindsight `v1.3.1`) and re-imported via `import_bank` under
+  `HINDSIGHT_API_LLM_PROVIDER=none`, re-embedding the frozen facts and observations with the
+  challenger's embedder/reranker.
+- **Scored set:** `corpus-v1` holds 237 questions (152 gold questions + 85 queries). The 50
+  unanswerable questions have empty `supporting_documents` (`src/memdrift/questions.py`) and are
+  excluded from IR scoring, leaving **187 scorable answerable questions**.
+- **Document mapping & scoring (deterministic, zero LLM judge):**
+  - **Primary IR metrics** score **facts only** (`types=["world", "experience"]`), where every
+    returned unit maps 1:1 to a single `document_id`, collapsed to best rank (`pytrec_eval`-aligned
+    definitions): `nDCG@10` within **3 points** and `Recall@10` within **5 points**.
+  - **Secondary measures:** `MRR`, `MAP@10`, `Hit@10`, `R-precision`, `mean_documents_returned`
+    (guards against token-budget starvation), plus an observation-inclusive diagnostic run that
+    expands each returned observation to all of its source facts' `document_id`s at the
+    observation's rank.
+- **Terminology & on-disk naming:** `GLOSSARY.md` distinguishes **Recall** (this Hindsight
+  retrieval stage), **Nugget recall** (the evaluation measure), and IR **`Recall@k`**. Because
+  `src/memdrift/build.py` currently uses `"recall"` as the stage key and directory
+  (`run/recall/*.json`) for consolidation nugget-recall labels (`labels.py` defines `label_recall`),
+  Step 2 will rename that key to `nugget_recall` (migrating existing `baseline-v1` directories in
+  `$MEMDRIFT_HOME/score/` after maintainer approval) so `run/recall/` belongs cleanly to the Recall
+  stage.
+
+### 2. Public LLM trace capture & cost accounting
+
+- `bench/base.env.example` already sets `HINDSIGHT_API_LLM_TRACE_MAX_CHARS=2000000` (sufficient for
+  `corpus-v1`'s ~823k-character transcripts plus prompt overhead); `bench/up.sh` must not override
+  it with a lower cap.
+- Step 2 will add `/llm-requests` fetching to `replay.py` and `challenge.sh` (nothing calls it yet)
+  and archive traces strictly under `$MEMDRIFT_HOME/score/` (never in the repo):
+  - **All stages:** per-call summary metrics (`operation`, `scope`, `status`, `input_tokens`,
+    `cached_tokens`, `output_tokens`, latency).
+  - **`reflect`, `refresh`, and any failed/empty `retain` or `consolidation` calls:** full prompt
+    and tool-call payloads, enabling **retrieval-vs-reasoning attribution** on failed answers and
+    pages.
+- `compare.md` will compute exact **USD per stage** from traced tokens + provider price tables
+  (including cached-token discounts) and report **Δ USD** and **quality-per-dollar** alongside
+  quality deltas, so cost efficiency can be verified cleanly whenever declared as the pre-run gain
+  (§1).
+
+### 3. Low-cost evaluation architecture (`ADR 0003`)
+
+Targets all three pay-as-you-go token sinks without weakening statistical rigor. Every paid step
+still requires showing a cost estimate and obtaining a maintainer-approved spending cap before
+running (§11).
+
+1. **Tiered `Screen` → full-corpus runs with statistical early stopping.** Each corpus version
+   defines a fixed, versioned, stratified **Screen** (`screen-v1`, ~25–40 docs / ~60 questions).
+   Challengers run on the Screen first and stop early **only** when a Holm-corrected one-sided
+   paired test across the screened primary measures (`p < 0.05`) shows the configuration is worse
+   than a primary margin, when it fails a deterministic Recall gate, or when it trips the
+   failed-answer gate (`> 0` failed or empty answers after retry unless `ALLOW_FAILED=1`, matching
+   `challenge.sh`). A Screen can only reject, never recommend.
+2. **Isolated-stage defaults.** `recall` runs with `HINDSIGHT_API_LLM_PROVIDER=none`; `reflect`
+   runs on a copy of baseline `run2`'s volume with `WORKER=false`; full-corpus replays (`MODE=all`)
+   run only when `retain` or `consolidation` changes and after passing the Screen.
+3. **Versioned 3-tier scoring cascade (`stage-labels-v3`, PPI-calibrated):**
+   - `stage-labels-v2` remains frozen (Claude-only) for existing `corpus-v1` comparisons. Moving
+     labels onto a new judge changes the rubric (§7), so the cascade will ship as **`stage-labels-v3`**
+     with its own pilot and agreement check against `stage-labels-v2` before adoption:
+   - **Tier 1 (Code, $0):** `recall` IR metrics, identifier matching, evidence-quote validation,
+     counts, lengths.
+   - **Tier 2 (TypeSafe Jev System One, ~$0.00005/call):** high-agreement binary/enum labels
+     (`support`, `standalone`, `in_mission`, `outdated`, `trap`).
+   - **Tier 3 (`ClaudeJudge` subscription escalation):** low-confidence Tier 2 items and complex
+     labels (nugget matching, claim splitting).
+   - Cascade rates are calibrated with `stats.ppi_mean` against the human/Claude gold sample.
+4. **`corpus-v2` reference build (<$10 or $0 API):** cap/excerpt long transcripts (~30k–60k chars
+   around change-history spans, preserving `n` at 5–10× fewer tokens) and use subscription-first
+   reference writers (Claude + Codex, or 1 cheap flash model + Claude).
+
+### 4. Traps and targeted probes (specced for `corpus-v2`)
+
+`corpus-v1` and `stage-labels-v2` remain frozen; these additions take effect when `corpus-v2` is
+opened:
+
+- **Trap (`GLOSSARY.md`), versioned as `trap-labels-v1`:** a pre-authored specific falsehood on a
+  **probe** or **gold question**, scored separately from stage labels (via Tier 2 Jev with Tier 3
+  escalation) so stored or asserted falsehoods are never averaged into coverage.
+  - **Recommendation rule:** Gold-question `trap_rate` is a **primary gate** with margin tied to
+    the measured noise floor: `max(3 points, baseline detectable effect)` (avoiding false failures
+    from single-answer variance). Probe `trap_rate` stays **diagnostic only** (never pooled,
+    preserving ADR 0001).
+- **Targeted diagnostic probes** covering concrete Hindsight failure modes: event date vs.
+  `mentioned_at` recency, cross-section knowledge-page consistency, borrowed-dimension no-invention
+  (dates/owners/places from neighbouring subjects), and speaker attribution.
+
+### Rollout order
+
+1. **Step 1 (docs & domain model):** `GLOSSARY.md`, `ADR 0002`, `ADR 0003`, and this `DESIGN.md`
+   revision.
+2. **Step 2 (non-breaking `corpus-v1` code):** `/llm-requests` trace capture + USD/attribution in
+   `compare.md`, renaming `build.py`'s `recall` key → `nugget_recall`, zero-LLM `recall` stage
+   runner + deterministic IR metrics, `screen-v1` tier support, and the `stage-labels-v3` 3-tier
+   scoring cascade + pilot (plus updating `README.md`, `docs/index.html`, and `llms.txt`).
+3. **Step 3 (`corpus-v2`):** length-bounded documents, subscription-first writers, `trap-labels-v1`
+   pre-authored Traps, and targeted failure-mode probes.
 
 ---
 
