@@ -1193,27 +1193,39 @@ def step_noise(ctx: Ctx) -> None:
     print("\n".join(lines))
 
 
-def _load_conf_prices(conf_path: Path) -> dict[str, float] | None:
-    """Parse optional INPUT_USD / CACHED_USD / OUTPUT_USD overrides from a challenger `.conf` file."""
+def _load_conf_prices(conf_path: Path) -> tuple[dict[str, float] | None, str | None]:
+    """Parse optional INPUT_USD / CACHED_USD / OUTPUT_USD overrides and MODEL from a `.conf` file.
+    Strips leading `export ` and inline `# ...` comments; warns and returns None on parse error."""
     if not conf_path.exists():
-        return None
+        return None, None
     vals: dict[str, float] = {}
+    model: str | None = None
     for line in conf_path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
         k, v = line.split("=", 1)
-        k, v = k.strip(), v.strip().strip("'\"")
-        if k in ("INPUT_USD", "CACHED_USD", "OUTPUT_USD") and v:
-            vals[k] = float(v)
+        k = k.strip()
+        v = v.split("#", 1)[0].strip().strip("'\"")
+        if k == "MODEL" and v:
+            model = v
+        elif k in ("INPUT_USD", "CACHED_USD", "OUTPUT_USD") and v:
+            try:
+                vals[k] = float(v)
+            except ValueError:
+                print(f"warning: ignoring invalid {k}={v!r} in {conf_path}", file=sys.stderr)
+                return None, model
     if "INPUT_USD" in vals and "OUTPUT_USD" in vals:
-        return {"in": vals["INPUT_USD"], "cached": vals.get("CACHED_USD", vals["INPUT_USD"]), "out": vals["OUTPUT_USD"]}
-    return None
+        return {"in": vals["INPUT_USD"], "cached": vals.get("CACHED_USD", vals["INPUT_USD"]), "out": vals["OUTPUT_USD"]}, model
+    return None, model
 
 
-def _load_traces(root: Path, runs: tuple[str, ...]) -> dict[str, list[dict]]:
-    """Collect archived `/llm-requests` trace summaries by stage across `runs`."""
+def _load_traces(root: Path, runs: tuple[str, ...]) -> dict[str, tuple[list[dict], bool]]:
+    """Collect archived `/llm-requests` trace summaries and error flags by stage across `runs`."""
     by_stage: dict[str, list[dict]] = {}
+    errors: dict[str, bool] = {}
     for run in runs:
         tdir = root / run / "traces"
         if not tdir.is_dir():
@@ -1222,28 +1234,30 @@ def _load_traces(root: Path, runs: tuple[str, ...]) -> dict[str, list[dict]]:
             data = load(f)
             stage = data.get("stage") or f.stem.split("-", 1)[0]
             by_stage.setdefault(stage, []).extend(data.get("summaries") or [])
-    return by_stage
+            if data.get("error"):
+                errors[stage] = True
+    return {st: (by_stage[st], errors.get(st, False)) for st in by_stage}
 
 
 def _failure_attribution(ctx: Ctx, name: str) -> dict[str, int]:
-    """Count failed challenger reflect answers by attribution (`retrieval` vs `reasoning`)."""
+    """Count challenger reflect outcomes by attribution bucket."""
     base, sdir, runs = _source(ctx, name)
     lab = sdir / "labels" / "claude"
     qs = {q["id"]: q for q in load(ctx.root / "questions/confirmed.json")}
-    counts = {"ok": 0, "retrieval": 0, "reasoning": 0}
+    counts = {"ok": 0, "retrieval": 0, "reasoning": 0, "error": 0, "unanswerable_miss": 0}
     for run in runs:
         ans_rows: dict[str, dict] = {}
         for f in (base / run).glob("reflect-*.json"):
             for a in load(f).get("answers", []):
                 ans_rows[a["id"]] = a
         for f in (lab / run / "answer").glob("*.json"):
-            a_lab = load(f)["labels"]
-            qid = a_lab.get("id")
+            answer_labels = load(f)["labels"]
+            qid = answer_labels.get("id")
             q = qs.get(qid, {})
             if qid not in ans_rows:
                 continue
             bucket = measures.answer_attribution(
-                ans_rows[qid], a_lab, q.get("supporting_documents") or [],
+                ans_rows[qid], answer_labels, q.get("supporting_documents") or [],
                 unanswerable=q.get("type") == "unanswerable",
             )
             counts[bucket] = counts.get(bucket, 0) + 1
@@ -1273,10 +1287,14 @@ def step_compare(ctx: Ctx, name: str) -> None:
     chal_root, out, chal_runs = _source(ctx, name)
     base_root = _source(ctx, None)[0]
     base_costs = measures.trace_cost_by_stage(_load_traces(base_root, chal_runs))
+    conf_prices, conf_model = _load_conf_prices(chal_root / "challenger.conf")
     chal_costs = measures.trace_cost_by_stage(_load_traces(chal_root, chal_runs),
-                                              override=_load_conf_prices(chal_root / "challenger.conf"))
-    primary_q = (rows.get("answer.strict") or rows.get("recall.ndcg_at_10") or {}).get("mean_run2")
-    costs = measures.cost_comparison(base_costs, chal_costs, primary_quality=primary_q) if (base_costs or chal_costs) else {}
+                                              override=conf_prices, override_model=conf_model)
+    primary_row = rows.get("answer.strict") or rows.get("recall.ndcg_at_10") or {}
+    costs = measures.cost_comparison(
+        base_costs, chal_costs,
+        base_quality=primary_row.get("mean_run1"), chal_quality=primary_row.get("mean_run2"),
+    ) if (base_costs or chal_costs) else {}
     attrib = _failure_attribution(ctx, name)
     save(out / "compare.json", {"measures": rows, "costs": costs, "attribution": attrib})
     lines = [f"# {name} vs baseline (gpt-6.1-sol), rubric {labels.rubric_hash()}, Claude labels", "",
@@ -1306,21 +1324,29 @@ def step_compare(ctx: Ctx, name: str) -> None:
         lines.append(f"| {k} | {n_str} | {r['mean_run1']:.3f} | {r['mean_run2']:.3f} | {r['mean_diff']:+.3f} | {p_str} | "
                      f"{'' if de is None else f'{de:.3f}'} | {verdict} |")
     if costs:
-        lines += ["", "## Token cost & latency (from /llm-requests traces)", "",
-                  "| stage | calls (base/chal) | chal tokens (cached) | chal latency | base USD | chal USD | delta USD | quality/$ |",
+        lines += ["", "## Token cost & latency (from /llm-requests traces)", ""]
+        if not base_costs:
+            lines += ["*Note: baseline has no archived `/llm-requests` traces (predates trace capture; replaying baseline is a paid run requiring an estimate and cap).*", ""]
+        lines += ["| stage | calls (base/chal) | chal tokens (cached) | chal latency | base USD | chal USD | delta USD | quality/$ (base/chal) |",
                   "|---|---|---|---|---|---|---|---|"]
         for st, c in costs.items():
-            b_u = c["price_status"] if c["base_usd"] is None else f"${c['base_usd']:.4f}"
-            c_u = c["price_status"] if c["chal_usd"] is None else f"${c['chal_usd']:.4f}"
-            d_u = "" if c["delta_usd"] is None else f"{c['delta_usd']:+.4f}"
-            q_u = "" if c["quality_per_dollar"] is None else f"{c['quality_per_dollar']:.2f}"
+            label = f"total ({', '.join(c['shared_stages'])})" if st == "total" and c.get("shared_stages") else st
+            base_usd = c["base_price_status"] if c["base_usd"] is None else f"${c['base_usd']:.4f}"
+            chal_usd = c["chal_price_status"] if c["chal_usd"] is None else f"${c['chal_usd']:.4f}"
+            delta_usd = "" if c["delta_usd"] is None else f"{c['delta_usd']:+.4f}"
+            bq, cq = c.get("base_quality_per_dollar"), c.get("chal_quality_per_dollar")
+            qpd_str = "" if (bq is None and cq is None) else f"{'—' if bq is None else f'{bq:.2f}'}/{'—' if cq is None else f'{cq:.2f}'}"
             lines.append(
-                f"| {st} | {c['base_calls']}/{c['chal_calls']} | {c['chal_tokens']:,} ({c['chal_cached_tokens']:,}) | "
-                f"{c['chal_duration_s']:.1f}s | {b_u} | {c_u} | {d_u} | {q_u} |"
+                f"| {label} | {c['base_calls']}/{c['chal_calls']} | {c['chal_tokens']:,} ({c['chal_cached_tokens']:,}) | "
+                f"{c['chal_duration_s']:.1f}s | {base_usd} | {chal_usd} | {delta_usd} | {qpd_str} |"
             )
-    if attrib["retrieval"] or attrib["reasoning"]:
+    if any(attrib[k] for k in ("retrieval", "reasoning", "error", "unanswerable_miss")):
         lines += ["", "## Failure attribution (retrieval vs. reasoning)", "",
-                  f"- ok: {attrib['ok']}, retrieval misses: {attrib['retrieval']}, reasoning misses: {attrib['reasoning']}"]
+                  "Rule: `retrieval` = at least one supporting document absent from recalled `document_id`s; "
+                  "`reasoning` = all supporting documents reached the model; `error` = reflect call failed; "
+                  "`unanswerable_miss` = failed to abstain on an unanswerable question.", "",
+                  f"- ok: {attrib['ok']}, retrieval: {attrib['retrieval']}, reasoning: {attrib['reasoning']}, "
+                  f"error: {attrib['error']}, unanswerable_miss: {attrib['unanswerable_miss']}"]
     write_atomic(out / "compare.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
 

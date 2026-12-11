@@ -44,13 +44,25 @@ def summarize_trace(entry: dict) -> dict:
     return {k: entry.get(k) for k in TRACE_SUMMARY_FIELDS}
 
 
-def keep_full_payload(stage: str, entry: dict) -> bool:
-    """Keep full prompt/output payloads for reflect, refresh (pages), and failed/empty retain or consolidation calls."""
-    if stage in ("reflect", "pages"):
-        return True
+def _is_non_llm_trace(entry: dict) -> bool:
+    """Exclude embedding and rerank calls traced alongside LLM calls in Hindsight v1.3.1."""
+    scope = str(entry.get("scope") or "")
+    return scope == "rerank" or scope.startswith("embedding_")
+
+
+def _is_failed_or_empty(entry: dict) -> bool:
     if entry.get("status") not in (None, "success") or entry.get("error"):
         return True
     return entry.get("output_tokens") == 0 or entry.get("output") in (None, "", {}, [])
+
+
+def keep_full_payload(stage: str, entry: dict) -> bool:
+    """Keep full prompt/output payloads for reflect, refresh, and failed/empty retain or consolidation calls."""
+    if _is_non_llm_trace(entry):
+        return False
+    if stage in ("reflect", "refresh"):
+        return True
+    return _is_failed_or_empty(entry)
 
 
 @dataclass(frozen=True)
@@ -177,7 +189,7 @@ class Replay:
             self.log(f"[{n}/{len(items)}] {item['document_id'][:48]:48s} {rows[-1]['chars']:8d} chars "
                      f"{rows[-1]['seconds']:7.1f}s {err or ''}")
         ended = now()
-        self.archive_traces(bank, "retain", short(bank), started, ended)
+        self.archive_traces(bank, "retain", short(bank), started, ended, operation="retain")
         failed = [r["document_id"] for r in rows if r["error"]]
         if failed:  # no output file: the next run retries exactly these documents
             raise RuntimeError(f"retain failed for {len(failed)} documents in {bank}: {failed[:5]}")
@@ -197,7 +209,7 @@ class Replay:
         self.sleep(5)
         after = wait_idle(self.bench, bank, sleep=self.sleep, log=self.log)
         ended = now()
-        self.archive_traces(bank, "consolidate", short(bank), started, ended)
+        self.archive_traces(bank, "consolidation", short(bank), started, ended, operation="consolidation")
         self._save(name, {"bank": bank, "started": started, "ended": ended, "seconds": round(time.monotonic() - t0, 1),
                           "stats_before": before, "stats_after": after})
 
@@ -221,7 +233,7 @@ class Replay:
                             "last_refreshed_at": got.get("last_refreshed_at")})
             self.log(f"  page {p['name'][:50]:50s} {results[-1]['seconds']:6.1f}s {len(got.get('content') or '')} chars")
         ended = now()
-        self.archive_traces(bank, "pages", short(bank), started, ended)
+        self.archive_traces(bank, "refresh", short(bank), started, ended)
         self._save(name, {"bank": bank, "started": started, "ended": ended, "pages": results})
 
     def reflect(self, bank: str, questions: list[dict], name: str) -> None:
@@ -231,8 +243,16 @@ class Replay:
             if self._done(f):
                 kept.update({a["id"]: a for a in json.loads((self.out / f).read_text())["answers"] if not a.get("error")})
         if self._done(name) and all(q["id"] in kept for q in questions):
+            # Retry trace archiving if a previous trace fetch errored.
+            tpath = self.out / "traces" / f"reflect-{short(bank)}.json"
+            if tpath.exists() and json.loads(tpath.read_text()).get("error"):
+                prev_starts = [a["started"] for a in kept.values() if a.get("started")]
+                prev_ends = [a["ended"] for a in kept.values() if a.get("ended")]
+                if prev_starts and prev_ends:
+                    self.archive_traces(bank, "reflect", short(bank), min(prev_starts), max(prev_ends), operation="reflect")
             return
-        started = now()
+        kept_starts = [a["started"] for a in kept.values() if a.get("started")]
+        started = min(kept_starts + [now()])
         rows = []
         for n, q in enumerate(questions, 1):
             if q["id"] in kept:
@@ -252,13 +272,14 @@ class Replay:
                                                  if isinstance(v, list) for s in v if isinstance(s, dict)})})
             self.log(f"[{n}/{len(questions)}] {q['id']} {rows[-1]['seconds']:6.1f}s {err or ''}")
             self._save(partial, {"bank": bank, "budget": self.budget, "answers": rows})
-        self.archive_traces(bank, "reflect", short(bank), started, now())
+        self.archive_traces(bank, "reflect", short(bank), started, now(), operation="reflect")
         self._save(name, {"bank": bank, "budget": self.budget, "answers": rows})
         (self.out / partial).unlink(missing_ok=True)
 
-    def archive_traces(self, bank: str, stage: str, tag: str, start_date: str, end_date: str) -> None:
-        """Archive `/llm-requests` trace summaries (all stages) and full payloads (reflect, pages,
-        and failed/empty retain or consolidation calls) under `out/traces/`."""
+    def archive_traces(self, bank: str, stage: str, tag: str, start_date: str, end_date: str, *,
+                       operation: str | None = None) -> None:
+        """Archive `/llm-requests` LLM trace summaries (all stages) and full payloads (reflect,
+        refresh, and failed/empty retain or consolidation calls) under `out/traces/`."""
         if not hasattr(self.bench, "llm_requests"):
             return
         tdir = self.out / "traces"
@@ -266,7 +287,8 @@ class Replay:
         path = tdir / f"{stage}-{tag}.json"
         existing = json.loads(path.read_text()) if path.exists() else {"summaries": [], "payloads": []}
         try:
-            entries = self.bench.llm_requests(bank, start_date=start_date, end_date=end_date)
+            entries = self.bench.llm_requests(bank, start_date=start_date, end_date=end_date,
+                                              operation=operation, call_type="llm")
             err = None
         except RuntimeError as e:
             entries, err = [], str(e)[:300]
@@ -274,6 +296,8 @@ class Replay:
         summaries = list(existing["summaries"])
         payloads = list(existing["payloads"])
         for entry in entries:
+            if _is_non_llm_trace(entry):
+                continue
             eid = entry.get("id")
             if eid and eid in seen:
                 continue
@@ -286,7 +310,7 @@ class Replay:
                     "status": entry.get("status"), "error": entry.get("error"),
                     "input": entry.get("input"), "output": entry.get("output"),
                 })
-        totals = {
+        totals = None if err and not summaries else {
             "calls": len(summaries),
             "errors": sum(1 for s in summaries if s.get("status") not in (None, "success") or s.get("error")),
             "input_tokens": sum(int(s.get("input_tokens") or 0) for s in summaries),
@@ -464,7 +488,7 @@ class Bench:
         return self._call("POST", self._bank(bank) + "/memories/recall", body, timeout=180)
 
     def llm_requests(self, bank: str, *, start_date: str | None = None, end_date: str | None = None,
-                     operation: str | None = None, page: int = 500) -> list[dict]:
+                     operation: str | None = None, call_type: str | None = "llm", page: int = 500) -> list[dict]:
         """Fetch all traced LLM requests for `bank` in `[start_date, end_date)` via `/llm-requests`."""
         items: list[dict] = []
         offset = 0
@@ -476,13 +500,10 @@ class Bench:
                 params["end_date"] = end_date
             if operation:
                 params["operation"] = operation
+            if call_type:
+                params["call_type"] = call_type
             qs = urllib.parse.urlencode(params)
-            try:
-                d = self._call("GET", f"{self._bank(bank)}/llm-requests?{qs}", timeout=120)
-            except RuntimeError as e:
-                if "HTTP 404" in str(e):
-                    return items
-                raise
+            d = self._call("GET", f"{self._bank(bank)}/llm-requests?{qs}", timeout=120)
             got = d.get("items") or []
             items.extend(got)
             offset += len(got)

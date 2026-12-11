@@ -21,23 +21,16 @@ from typing import Callable
 
 # USD per million tokens. Thinking tokens bill as output. Check against the provider's price
 # page before each evaluation; the estimate is only as good as these numbers.
-PRICES = {  # USD per 1M tokens, ai.google.dev pricing page (updated 2026-10-27)
+PRICES = {  # USD per 1M tokens, ai.google.dev pricing page (updated 2026-10-27; cached = 25% of input)
     "gemini-4-neon": {"in": 3.00, "cached": 0.75, "out": 15.00},
     "gemini-4-hydrogen": {"in": 1.50, "cached": 0.375, "out": 7.50},
     "gemini-3.8-flash": {"in": 0.75, "cached": 0.1875, "out": 3.75},  # until 2026-12-31; $1.50 / $7.50 from 2027-01-01
 }
 
-# Default token prices (USD per 1M tokens) for `/llm-requests` trace USD accounting (DESIGN 2026-12-10 §2).
-# Per-challenger `.conf` overrides (`INPUT_USD`, `CACHED_USD`, `OUTPUT_USD`) take precedence; unlisted models
-# report raw token counts with `price_status="price: unset"` instead of failing.
-MODEL_PRICES: dict[str, dict[str, float]] = {
-    **PRICES,
-    "gpt-6.1-sol": {"in": 2.50, "cached": 0.25, "out": 10.00},
-    "gpt-6.2-sol": {"in": 2.50, "cached": 0.25, "out": 10.00},
-    "gpt-6-luna": {"in": 0.50, "cached": 0.05, "out": 2.00},
-    "MiniMax-M3.1-Flash": {"in": 0.15, "cached": 0.03, "out": 0.60},
-    "MiniMax-M3": {"in": 0.30, "cached": 0.06, "out": 1.20},
-}
+# Default token prices for `/llm-requests` trace USD accounting (DESIGN 2026-12-10 §2).
+# Only cited prices live here; other models report raw token counts with `price_status="price: unset"`
+# unless the challenger `.conf` supplies `INPUT_USD` / `CACHED_USD` / `OUTPUT_USD`.
+MODEL_PRICES: dict[str, dict[str, float]] = dict(PRICES)
 
 
 def _lookup_price(model: str, prices: dict[str, dict[str, float]]) -> dict[str, float] | None:
@@ -49,44 +42,54 @@ def _lookup_price(model: str, prices: dict[str, dict[str, float]]) -> dict[str, 
     return prices.get(short)
 
 
-def trace_cost_usd(summaries: list[dict], prices: dict[str, dict[str, float]] | None = None,
-                   override: dict[str, float] | None = None) -> dict:
-    """Compute token totals, latency and USD from `/llm-requests` summary entries.
+def _model_matches(call_model: str, target_model: str) -> bool:
+    if not target_model:
+        return True
+    return call_model == target_model or call_model.rsplit("/", 1)[-1] == target_model.rsplit("/", 1)[-1]
 
-    `override` (e.g. from challenger `.conf`: `{"in": ..., "cached": ..., "out": ...}`) applies to
-    every call when set. Unpriced models never raise: `usd` is None and `price_status` is `"price: unset"`."""
+
+def trace_cost_usd(summaries: list[dict], prices: dict[str, dict[str, float]] | None = None,
+                   override: dict[str, float] | None = None, *, override_model: str | None = None,
+                   has_error: bool = False) -> dict:
+    """Compute token totals, latency and USD from `/llm-requests` LLM summary entries.
+
+    Embedding/rerank scopes are excluded defensively. Empty summaries or trace fetch errors return
+    `usd=None, price_status="no traces"` (never $0). When `override` is given with `override_model`,
+    it applies only to calls matching that model; unlisted models return `price_status="price: unset"`."""
     table = prices if prices is not None else MODEL_PRICES
-    calls = len(summaries)
-    in_tok = sum(int(s.get("input_tokens") or 0) for s in summaries)
-    cached_tok = sum(int(s.get("cached_tokens") or 0) for s in summaries)
-    out_tok = sum(int(s.get("output_tokens") or 0) for s in summaries)
-    thoughts_tok = sum(int(s.get("thoughts_tokens") or 0) for s in summaries)
-    dur_ms = sum(int(s.get("duration_ms") or 0) for s in summaries)
+    llm_rows = [s for s in summaries if str(s.get("scope") or "") != "rerank"
+                and not str(s.get("scope") or "").startswith("embedding_")]
+    base = {
+        "calls": len(llm_rows),
+        "input_tokens": sum(int(s.get("input_tokens") or 0) for s in llm_rows),
+        "cached_tokens": sum(int(s.get("cached_tokens") or 0) for s in llm_rows),
+        "output_tokens": sum(int(s.get("output_tokens") or 0) for s in llm_rows),
+        "thoughts_tokens": sum(int(s.get("thoughts_tokens") or 0) for s in llm_rows),
+        "duration_ms": sum(int(s.get("duration_ms") or 0) for s in llm_rows),
+    }
+    if has_error or not llm_rows:
+        return {**base, "usd": None, "price_status": "no traces", "unpriced_models": []}
     total_usd = 0.0
     unpriced: set[str] = set()
-    for s in summaries:
-        p = override if override is not None else _lookup_price(str(s.get("model") or ""), table)
+    for s in llm_rows:
+        m = str(s.get("model") or "")
+        if override is not None and _model_matches(m, override_model or ""):
+            p = override
+        else:
+            p = _lookup_price(m, table)
         if p is None:
-            unpriced.add(str(s.get("model") or "unknown"))
+            unpriced.add(m or "unknown")
             continue
-        it = int(s.get("input_tokens") or 0)
-        ct = min(it, int(s.get("cached_tokens") or 0))
-        ot = int(s.get("output_tokens") or 0) + int(s.get("thoughts_tokens") or 0)
+        in_tok = int(s.get("input_tokens") or 0)
+        cached_tok = min(in_tok, int(s.get("cached_tokens") or 0))
+        out_tok = int(s.get("output_tokens") or 0) + int(s.get("thoughts_tokens") or 0)
         p_in = float(p["in"])
         p_cached = float(p.get("cached", p_in))
         p_out = float(p["out"])
-        total_usd += ((it - ct) * p_in + ct * p_cached + ot * p_out) / 1e6
+        total_usd += ((in_tok - cached_tok) * p_in + cached_tok * p_cached + out_tok * p_out) / 1e6
     if unpriced:
-        return {
-            "calls": calls, "input_tokens": in_tok, "cached_tokens": cached_tok,
-            "output_tokens": out_tok, "thoughts_tokens": thoughts_tok, "duration_ms": dur_ms,
-            "usd": None, "price_status": "price: unset", "unpriced_models": sorted(unpriced),
-        }
-    return {
-        "calls": calls, "input_tokens": in_tok, "cached_tokens": cached_tok,
-        "output_tokens": out_tok, "thoughts_tokens": thoughts_tok, "duration_ms": dur_ms,
-        "usd": round(total_usd, 6), "price_status": "priced", "unpriced_models": [],
-    }
+        return {**base, "usd": None, "price_status": "price: unset", "unpriced_models": sorted(unpriced)}
+    return {**base, "usd": round(total_usd, 6), "price_status": "priced", "unpriced_models": []}
 
 
 class BudgetStop(RuntimeError):

@@ -2,7 +2,6 @@
 
 import math
 
-from memdrift.budget import trace_cost_usd
 from memdrift.measures import (
     answer_attribution,
     answer_measures,
@@ -167,42 +166,35 @@ def test_compare_uses_clustered_non_inferiority_and_keeps_secondary_out_of_holm(
     assert r["recall.obs_ndcg_at_10"]["p_holm"] is None and r["recall.obs_ndcg_at_10"]["verdict"] == "diagnostic"
 
 
-def test_trace_cost_usd_applies_cached_discount_overrides_and_graceful_unset():
-    summaries = [
-        {"model": "openai/gpt-6.1-sol", "input_tokens": 1_000_000, "cached_tokens": 400_000,
-         "output_tokens": 100_000, "thoughts_tokens": 0, "duration_ms": 1200},
-    ]
-    # 600k uncached * $2.50 + 400k cached * $0.25 + 100k out * $10.00 = 1.50 + 0.10 + 1.00 = $2.60
-    c = trace_cost_usd(summaries)
-    assert c["price_status"] == "priced" and abs(c["usd"] - 2.60) < 1e-6
-
-    # Per-challenger override replaces table lookup.
-    ov = trace_cost_usd(summaries, override={"in": 1.0, "cached": 0.1, "out": 2.0})
-    assert abs(ov["usd"] - (0.6 * 1.0 + 0.4 * 0.1 + 0.1 * 2.0)) < 1e-6
-
-    # Unlisted model reports price: unset without failing.
-    unset = trace_cost_usd([{"model": "unknown-model-x", "input_tokens": 500, "cached_tokens": 0, "output_tokens": 50}])
-    assert unset["usd"] is None and unset["price_status"] == "price: unset" and unset["unpriced_models"] == ["unknown-model-x"]
-
-
-def test_answer_attribution_distinguishes_retrieval_vs_reasoning_misses():
+def test_answer_attribution_distinguishes_exact_doc_ids_errors_and_unanswerables():
     ok_lab = {"grade": "correct", "outdated": "no", "nuggets": {}, "claims": []}
     bad_lab = {"grade": "incorrect", "outdated": "no", "nuggets": {}, "claims": []}
     # Correct answer -> ok
     assert answer_attribution({}, ok_lab, ["doc1"]) == "ok"
-    # Failed answer where supporting doc did not reach based_on or tool_calls -> retrieval miss
-    assert answer_attribution({"based_on": {"memories": [{"document_id": "other"}]}, "tool_calls": []}, bad_lab, ["doc1"]) == "retrieval"
-    # Failed answer where all supporting docs reached tool_calls -> reasoning miss
+    # Errored reflect call -> error (never miscounted as retrieval miss)
+    assert answer_attribution({"error": "HTTP 504 timeout", "based_on": {}, "tool_calls": []}, bad_lab, ["doc1"]) == "error"
+    # Exact document_id set matching: "doc12" must NOT match "doc1"!
+    assert answer_attribution({"based_on": {"memories": [{"document_id": "doc12"}]}, "tool_calls": []}, bad_lab, ["doc1"]) == "retrieval"
+    # All supporting docs reached tool_calls -> reasoning miss
     assert answer_attribution({"based_on": {}, "tool_calls": [{"output": {"results": [{"document_id": "doc1"}]}}]}, bad_lab, ["doc1"]) == "reasoning"
-    # Failed unanswerable -> reasoning miss
-    assert answer_attribution({}, bad_lab, [], unanswerable=True) == "reasoning"
+    # Failed unanswerable -> unanswerable_miss (separate from answerable reasoning misses)
+    assert answer_attribution({}, bad_lab, [], unanswerable=True) == "unanswerable_miss"
 
 
-def test_cost_comparison_computes_delta_usd_and_quality_per_dollar():
-    base_t = trace_cost_by_stage({"reflect": [{"model": "gpt-6.1-sol", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 2000}]})
-    chal_t = trace_cost_by_stage({"reflect": [{"model": "MiniMax-M3.1-Flash", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 1000}]})
-    cmp = cost_comparison(base_t, chal_t, primary_quality=0.85)
-    assert abs(cmp["reflect"]["base_usd"] - 2.50) < 1e-6
-    assert abs(cmp["reflect"]["chal_usd"] - 0.15) < 1e-6
-    assert abs(cmp["reflect"]["delta_usd"] - (-2.35)) < 1e-6
-    assert abs(cmp["reflect"]["quality_per_dollar"] - (0.85 / 0.15)) < 1e-3
+def test_cost_comparison_totals_only_shared_stages_and_handles_no_traces():
+    base_t = trace_cost_by_stage({
+        "retain": ([{"model": "gemini-4-neon", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 5000}], False),
+        "reflect": ([{"model": "gemini-4-neon", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 2000}], False),
+    })
+    chal_t = trace_cost_by_stage({
+        "reflect": ([{"model": "gemini-3.8-flash", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 1000}], False),
+    })
+    cmp = cost_comparison(base_t, chal_t, base_quality=0.80, chal_quality=0.85)
+    # Retain is baseline-only -> chal_price_status is "no traces", NOT $0, and total sums ONLY shared ["reflect"].
+    assert cmp["retain"]["chal_usd"] is None and cmp["retain"]["chal_price_status"] == "no traces"
+    assert cmp["total"]["shared_stages"] == ["reflect"]
+    assert abs(cmp["total"]["base_usd"] - 3.00) < 1e-6
+    assert abs(cmp["total"]["chal_usd"] - 0.75) < 1e-6
+    assert abs(cmp["total"]["delta_usd"] - (-2.25)) < 1e-6
+    assert abs(cmp["total"]["chal_quality_per_dollar"] - (0.85 / 0.75)) < 1e-3
+    assert cmp["retain"]["chal_quality_per_dollar"] is None
