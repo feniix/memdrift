@@ -29,6 +29,8 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from .budget import is_non_llm_trace
+
 ITEM_FIELDS = ("context", "metadata", "tags", "observation_scopes", "strategy")
 # Config keys that change what a replay produces: a bank created without them is not production's.
 VITAL_CONFIG = ("retain_", "consolidation_", "observations_", "enable_", "reflect_", "mental_model_", "entit")
@@ -44,12 +46,6 @@ def summarize_trace(entry: dict) -> dict:
     return {k: entry.get(k) for k in TRACE_SUMMARY_FIELDS}
 
 
-def _is_non_llm_trace(entry: dict) -> bool:
-    """Exclude embedding and rerank calls traced alongside LLM calls in Hindsight v1.3.1."""
-    scope = str(entry.get("scope") or "")
-    return scope == "rerank" or scope.startswith("embedding_")
-
-
 def _is_failed_or_empty(entry: dict) -> bool:
     if entry.get("status") not in (None, "success") or entry.get("error"):
         return True
@@ -58,11 +54,19 @@ def _is_failed_or_empty(entry: dict) -> bool:
 
 def keep_full_payload(stage: str, entry: dict) -> bool:
     """Keep full prompt/output payloads for reflect, refresh, and failed/empty retain or consolidation calls."""
-    if _is_non_llm_trace(entry):
+    if is_non_llm_trace(entry):
         return False
     if stage in ("reflect", "refresh"):
         return True
     return _is_failed_or_empty(entry)
+
+
+def _earliest_iso(timestamps: list[str]) -> str:
+    return min(timestamps, key=datetime.fromisoformat)
+
+
+def _latest_iso(timestamps: list[str]) -> str:
+    return max(timestamps, key=datetime.fromisoformat)
 
 
 @dataclass(frozen=True)
@@ -154,6 +158,8 @@ class Replay:
         if not self._done(f"retain-{tag}.json"):
             self.bench.create_bank(bank, {**config, "enable_auto_consolidation": False})
             self.retain(bank, retain_items(docs), f"retain-{tag}.json", source)
+        else:
+            self._retry_errored_trace(bank, "retain", tag, f"retain-{tag}.json", operation="retain")
         self.snapshot(bank, f"{tag}-retained.zip")
         self.consolidate(bank, f"consolidate-{tag}.json")
         self.snapshot(bank, f"{tag}-consolidated.zip")
@@ -189,12 +195,13 @@ class Replay:
             self.log(f"[{n}/{len(items)}] {item['document_id'][:48]:48s} {rows[-1]['chars']:8d} chars "
                      f"{rows[-1]['seconds']:7.1f}s {err or ''}")
         ended = now()
-        self.archive_traces(bank, "retain", short(bank), started, ended, operation="retain")
         failed = [r["document_id"] for r in rows if r["error"]]
         if failed:  # no output file: the next run retries exactly these documents
+            self.archive_traces(bank, "retain", short(bank), started, ended, operation="retain")
             raise RuntimeError(f"retain failed for {len(failed)} documents in {bank}: {failed[:5]}")
         self._save(name, {"bank": bank, "source": source, "started": started, "ended": ended,
                           "stats": self.bench.stats(bank), "docs": rows})
+        self.archive_traces(bank, "retain", short(bank), started, ended, operation="retain")
 
     def snapshot(self, bank: str, name: str) -> None:
         path = self.out / "snapshots" / name
@@ -203,18 +210,21 @@ class Replay:
 
     def consolidate(self, bank: str, name: str) -> None:
         if self._done(name):
+            self._retry_errored_trace(bank, "consolidation", short(bank), name, operation_prefix="consolidation")
             return
         before, started, t0 = self.bench.stats(bank), now(), time.monotonic()
         self.bench.consolidate(bank)
         self.sleep(5)
         after = wait_idle(self.bench, bank, sleep=self.sleep, log=self.log)
         ended = now()
-        self.archive_traces(bank, "consolidation", short(bank), started, ended, operation="consolidation")
         self._save(name, {"bank": bank, "started": started, "ended": ended, "seconds": round(time.monotonic() - t0, 1),
                           "stats_before": before, "stats_after": after})
+        # Fetch without operation= filter and keep prefix "consolidation" so `consolidation_dedup` calls are included.
+        self.archive_traces(bank, "consolidation", short(bank), started, ended, operation_prefix="consolidation")
 
     def pages(self, bank: str, pages: list[dict], name: str) -> None:
         if self._done(name):
+            self._retry_errored_trace(bank, "refresh", short(bank), name)
             return
         started, results = now(), []
         for p in pages:
@@ -233,8 +243,8 @@ class Replay:
                             "last_refreshed_at": got.get("last_refreshed_at")})
             self.log(f"  page {p['name'][:50]:50s} {results[-1]['seconds']:6.1f}s {len(got.get('content') or '')} chars")
         ended = now()
-        self.archive_traces(bank, "refresh", short(bank), started, ended)
         self._save(name, {"bank": bank, "started": started, "ended": ended, "pages": results})
+        self.archive_traces(bank, "refresh", short(bank), started, ended)
 
     def reflect(self, bank: str, questions: list[dict], name: str) -> None:
         """Answers every question; a rerun asks again only the questions whose answer failed."""
@@ -243,16 +253,10 @@ class Replay:
             if self._done(f):
                 kept.update({a["id"]: a for a in json.loads((self.out / f).read_text())["answers"] if not a.get("error")})
         if self._done(name) and all(q["id"] in kept for q in questions):
-            # Retry trace archiving if a previous trace fetch errored.
-            tpath = self.out / "traces" / f"reflect-{short(bank)}.json"
-            if tpath.exists() and json.loads(tpath.read_text()).get("error"):
-                prev_starts = [a["started"] for a in kept.values() if a.get("started")]
-                prev_ends = [a["ended"] for a in kept.values() if a.get("ended")]
-                if prev_starts and prev_ends:
-                    self.archive_traces(bank, "reflect", short(bank), min(prev_starts), max(prev_ends), operation="reflect")
+            self._retry_errored_trace(bank, "reflect", short(bank), name, operation="reflect")
             return
         kept_starts = [a["started"] for a in kept.values() if a.get("started")]
-        started = min(kept_starts + [now()])
+        started = _earliest_iso(kept_starts + [now()])
         rows = []
         for n, q in enumerate(questions, 1):
             if q["id"] in kept:
@@ -272,57 +276,98 @@ class Replay:
                                                  if isinstance(v, list) for s in v if isinstance(s, dict)})})
             self.log(f"[{n}/{len(questions)}] {q['id']} {rows[-1]['seconds']:6.1f}s {err or ''}")
             self._save(partial, {"bank": bank, "budget": self.budget, "answers": rows})
-        self.archive_traces(bank, "reflect", short(bank), started, now(), operation="reflect")
-        self._save(name, {"bank": bank, "budget": self.budget, "answers": rows})
+        ended = now()
+        self._save(name, {"bank": bank, "budget": self.budget, "started": started, "ended": ended, "answers": rows})
         (self.out / partial).unlink(missing_ok=True)
+        self.archive_traces(bank, "reflect", short(bank), started, ended, operation="reflect")
+
+    def _trace_path(self, stage: str, tag: str) -> Path:
+        return self.out / "traces" / f"{stage}-{tag}.json"
+
+    def _retry_errored_trace(self, bank: str, stage: str, tag: str, output_file: str, *,
+                             operation: str | None = None, operation_prefix: str | None = None) -> None:
+        """Re-archive traces on rerun when a previous trace fetch failed for a finished stage."""
+        tpath = self._trace_path(stage, tag)
+        if not tpath.exists():
+            return
+        try:
+            errored = bool(json.loads(tpath.read_text()).get("error"))
+        except Exception:
+            errored = True
+        if not errored:
+            return
+        try:
+            rec = json.loads((self.out / output_file).read_text())
+        except Exception:
+            return
+        started, ended = rec.get("started"), rec.get("ended")
+        if not (started and ended) and rec.get("answers"):
+            starts = [a["started"] for a in rec["answers"] if a.get("started")]
+            ends = [a["ended"] for a in rec["answers"] if a.get("ended")]
+            if starts and ends:
+                started, ended = _earliest_iso(starts), _latest_iso(ends)
+        if started and ended:
+            self.archive_traces(bank, stage, tag, started, ended, operation=operation,
+                                operation_prefix=operation_prefix)
 
     def archive_traces(self, bank: str, stage: str, tag: str, start_date: str, end_date: str, *,
-                       operation: str | None = None) -> None:
+                       operation: str | None = None, operation_prefix: str | None = None) -> None:
         """Archive `/llm-requests` LLM trace summaries (all stages) and full payloads (reflect,
-        refresh, and failed/empty retain or consolidation calls) under `out/traces/`."""
+        refresh, and failed/empty retain or consolidation calls) under `out/traces/`.
+        Never raises: trace archiving must not fail or cause a paid stage to rerun."""
         if not hasattr(self.bench, "llm_requests"):
             return
-        tdir = self.out / "traces"
-        tdir.mkdir(parents=True, exist_ok=True)
-        path = tdir / f"{stage}-{tag}.json"
-        existing = json.loads(path.read_text()) if path.exists() else {"summaries": [], "payloads": []}
         try:
-            entries = self.bench.llm_requests(bank, start_date=start_date, end_date=end_date,
-                                              operation=operation, call_type="llm")
-            err = None
-        except RuntimeError as e:
-            entries, err = [], str(e)[:300]
-        seen = {s["id"] for s in existing["summaries"] if s.get("id")}
-        summaries = list(existing["summaries"])
-        payloads = list(existing["payloads"])
-        for entry in entries:
-            if _is_non_llm_trace(entry):
-                continue
-            eid = entry.get("id")
-            if eid and eid in seen:
-                continue
-            if eid:
-                seen.add(eid)
-            summaries.append(summarize_trace(entry))
-            if keep_full_payload(stage, entry):
-                payloads.append({
-                    "id": eid, "operation": entry.get("operation"), "scope": entry.get("scope"),
-                    "status": entry.get("status"), "error": entry.get("error"),
-                    "input": entry.get("input"), "output": entry.get("output"),
-                })
-        totals = None if err and not summaries else {
-            "calls": len(summaries),
-            "errors": sum(1 for s in summaries if s.get("status") not in (None, "success") or s.get("error")),
-            "input_tokens": sum(int(s.get("input_tokens") or 0) for s in summaries),
-            "cached_tokens": sum(int(s.get("cached_tokens") or 0) for s in summaries),
-            "output_tokens": sum(int(s.get("output_tokens") or 0) for s in summaries),
-            "thoughts_tokens": sum(int(s.get("thoughts_tokens") or 0) for s in summaries),
-            "duration_ms": sum(int(s.get("duration_ms") or 0) for s in summaries),
-        }
-        self._save(f"traces/{stage}-{tag}.json", {
-            "bank": bank, "stage": stage, "start_date": start_date, "end_date": end_date,
-            "error": err, "totals": totals, "summaries": summaries, "payloads": payloads,
-        })
+            tdir = self.out / "traces"
+            tdir.mkdir(parents=True, exist_ok=True)
+            path = self._trace_path(stage, tag)
+            try:
+                existing = json.loads(path.read_text()) if path.exists() else {"summaries": [], "payloads": []}
+                if not isinstance(existing, dict):
+                    existing = {"summaries": [], "payloads": []}
+            except Exception:
+                existing = {"summaries": [], "payloads": []}
+            try:
+                entries = self.bench.llm_requests(bank, start_date=start_date, end_date=end_date,
+                                                  operation=operation, call_type="llm")
+                err = None
+            except Exception as e:
+                entries, err = [], str(e)[:300]
+            seen = {s["id"] for s in existing.get("summaries", []) if isinstance(s, dict) and s.get("id")}
+            summaries = list(existing.get("summaries") or [])
+            payloads = list(existing.get("payloads") or [])
+            for entry in entries:
+                if is_non_llm_trace(entry):
+                    continue
+                if operation_prefix and not str(entry.get("operation") or "").startswith(operation_prefix):
+                    continue
+                eid = entry.get("id")
+                if eid and eid in seen:
+                    continue
+                if eid:
+                    seen.add(eid)
+                summaries.append(summarize_trace(entry))
+                if keep_full_payload(stage, entry):
+                    payloads.append({
+                        "id": eid, "operation": entry.get("operation"), "scope": entry.get("scope"),
+                        "status": entry.get("status"), "error": entry.get("error"),
+                        "input": entry.get("input"), "output": entry.get("output"),
+                    })
+            totals = None if err and not summaries else {
+                "calls": len(summaries),
+                "errors": sum(1 for s in summaries if s.get("status") not in (None, "success") or s.get("error")),
+                "input_tokens": sum(int(s.get("input_tokens") or 0) for s in summaries),
+                "cached_tokens": sum(int(s.get("cached_tokens") or 0) for s in summaries),
+                "output_tokens": sum(int(s.get("output_tokens") or 0) for s in summaries),
+                "thoughts_tokens": sum(int(s.get("thoughts_tokens") or 0) for s in summaries),
+                "duration_ms": sum(int(s.get("duration_ms") or 0) for s in summaries),
+            }
+            self._save(f"traces/{stage}-{tag}.json", {
+                "bank": bank, "stage": stage, "start_date": start_date, "end_date": end_date,
+                "error": err, "totals": totals, "summaries": summaries, "payloads": payloads,
+            })
+        except Exception as e:
+            self.log(f"warning: trace archiving failed for {stage}-{tag}: {e}")
 
     def recall(self, bank: str, questions: list[dict], name: str, cfg: RecallConfig | None = None) -> None:
         """Isolated zero-LLM Recall stage (ADR 0002): queries every answerable question with

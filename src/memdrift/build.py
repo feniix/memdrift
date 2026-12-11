@@ -65,7 +65,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import audit, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, stats
+from . import audit, budget, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, stats
 from .approvals import from_labels, to_label_items
 from .budget import Estimate, Ledger, gemini_cost
 from .cache import Cache, write_atomic
@@ -1195,10 +1195,11 @@ def step_noise(ctx: Ctx) -> None:
 
 def _load_conf_prices(conf_path: Path) -> tuple[dict[str, float] | None, str | None]:
     """Parse optional INPUT_USD / CACHED_USD / OUTPUT_USD overrides and MODEL from a `.conf` file.
-    Strips leading `export ` and inline `# ...` comments; warns and returns None on parse error."""
+    Strips leading `export ` and inline `# ...` comments; warns on bad floats without dropping MODEL."""
     if not conf_path.exists():
         return None, None
     vals: dict[str, float] = {}
+    bad_price = False
     model: str | None = None
     for line in conf_path.read_text().splitlines():
         line = line.strip()
@@ -1216,8 +1217,8 @@ def _load_conf_prices(conf_path: Path) -> tuple[dict[str, float] | None, str | N
                 vals[k] = float(v)
             except ValueError:
                 print(f"warning: ignoring invalid {k}={v!r} in {conf_path}", file=sys.stderr)
-                return None, model
-    if "INPUT_USD" in vals and "OUTPUT_USD" in vals:
+                bad_price = True
+    if not bad_price and "INPUT_USD" in vals and "OUTPUT_USD" in vals:
         return {"in": vals["INPUT_USD"], "cached": vals.get("CACHED_USD", vals["INPUT_USD"]), "out": vals["OUTPUT_USD"]}, model
     return None, model
 
@@ -1239,12 +1240,34 @@ def _load_traces(root: Path, runs: tuple[str, ...]) -> dict[str, tuple[list[dict
     return {st: (by_stage[st], errors.get(st, False)) for st in by_stage}
 
 
+def _snapshot_text_map(snap_path: Path) -> dict[str, set[str]]:
+    """Map exact fact and observation texts from a consolidated snapshot back to their document_ids."""
+    if not snap_path.exists():
+        return {}
+    snap = pilot.snapshot(snap_path)
+    tmap: dict[str, set[str]] = {}
+    for did, facts in snap["documents"].items():
+        for f in facts:
+            txt = (f.get("text") or "").strip()
+            if txt:
+                tmap.setdefault(txt, set()).add(did)
+    for o in snap["observations"]:
+        txt = (o.get("text") or "").strip()
+        docs = {s["document_id"] for s in (o.get("sources") or []) if s.get("document_id")}
+        if txt and docs:
+            tmap.setdefault(txt, set()).update(docs)
+    return tmap
+
+
 def _failure_attribution(ctx: Ctx, name: str) -> dict[str, int]:
-    """Count challenger reflect outcomes by attribution bucket."""
+    """Count challenger reflect outcomes by attribution bucket, resolving v1.3.1 stripped tool
+    results via consolidated snapshots when available."""
     base, sdir, runs = _source(ctx, name)
+    baseline_root = _source(ctx, None)[0]
     lab = sdir / "labels" / "claude"
     qs = {q["id"]: q for q in load(ctx.root / "questions/confirmed.json")}
-    counts = {"ok": 0, "retrieval": 0, "reasoning": 0, "error": 0, "unanswerable_miss": 0}
+    counts = {"ok": 0, "retrieval": 0, "reasoning": 0, "unresolved": 0, "error": 0, "unanswerable_miss": 0, "unknown": 0}
+    snap_cache: dict[tuple[str, str], dict[str, set[str]]] = {}
     for run in runs:
         ans_rows: dict[str, dict] = {}
         for f in (base / run).glob("reflect-*.json"):
@@ -1256,9 +1279,19 @@ def _failure_attribution(ctx: Ctx, name: str) -> dict[str, int]:
             q = qs.get(qid, {})
             if qid not in ans_rows:
                 continue
+            sb = pilot.short(q["bank"]) if q.get("bank") else ""
+            tmap: dict[str, set[str]] = {}
+            if sb:
+                key = (run, sb)
+                if key not in snap_cache:
+                    cand = base / run / "snapshots" / f"{sb}-consolidated.zip"
+                    if not cand.exists():
+                        cand = baseline_root / run / "snapshots" / f"{sb}-consolidated.zip"
+                    snap_cache[key] = _snapshot_text_map(cand)
+                tmap = snap_cache[key]
             bucket = measures.answer_attribution(
                 ans_rows[qid], answer_labels, q.get("supporting_documents") or [],
-                unanswerable=q.get("type") == "unanswerable",
+                unanswerable=q.get("type") == "unanswerable", text_to_docs=tmap,
             )
             counts[bucket] = counts.get(bucket, 0) + 1
     return counts
@@ -1286,9 +1319,10 @@ def step_compare(ctx: Ctx, name: str) -> None:
     rows = measures.compare(base, chal, clusters=clusters)
     chal_root, out, chal_runs = _source(ctx, name)
     base_root = _source(ctx, None)[0]
-    base_costs = measures.trace_cost_by_stage(_load_traces(base_root, chal_runs))
+    price_table = budget.load_prices(MEMDRIFT_HOME)
+    base_costs = measures.trace_cost_by_stage(_load_traces(base_root, chal_runs), prices=price_table)
     conf_prices, conf_model = _load_conf_prices(chal_root / "challenger.conf")
-    chal_costs = measures.trace_cost_by_stage(_load_traces(chal_root, chal_runs),
+    chal_costs = measures.trace_cost_by_stage(_load_traces(chal_root, chal_runs), prices=price_table,
                                               override=conf_prices, override_model=conf_model)
     primary_row = rows.get("answer.strict") or rows.get("recall.ndcg_at_10") or {}
     costs = measures.cost_comparison(
@@ -1296,7 +1330,7 @@ def step_compare(ctx: Ctx, name: str) -> None:
         base_quality=primary_row.get("mean_run1"), chal_quality=primary_row.get("mean_run2"),
     ) if (base_costs or chal_costs) else {}
     attrib = _failure_attribution(ctx, name)
-    save(out / "compare.json", {"measures": rows, "costs": costs, "attribution": attrib})
+    save(out / "compare.json", {"schema_version": 2, "measures": rows, "costs": costs, "attribution": attrib})
     lines = [f"# {name} vs baseline (gpt-6.1-sol), rubric {labels.rubric_hash()}, Claude labels", "",
              "Paired per unit over the challenger's runs. diff = challenger - baseline. Holm-corrected p over primary measures.",
              "Lower is better for: " + ", ".join(sorted(measures.LOWER_IS_BETTER)) + ".", ""]
@@ -1324,7 +1358,9 @@ def step_compare(ctx: Ctx, name: str) -> None:
         lines.append(f"| {k} | {n_str} | {r['mean_run1']:.3f} | {r['mean_run2']:.3f} | {r['mean_diff']:+.3f} | {p_str} | "
                      f"{'' if de is None else f'{de:.3f}'} | {verdict} |")
     if costs:
-        lines += ["", "## Token cost & latency (from /llm-requests traces)", ""]
+        lines += ["", "## Token cost & latency (from /llm-requests traces, LLM calls only)", "",
+                  "*Scope: `call_type=llm` (excludes embedding, rerank, and decision-model calls). One failed bank trace blanks that stage. "
+                  "Quality/$ divides primary quality by reflect/shared-stage USD (reflect may include probe banks).*", ""]
         if not base_costs:
             lines += ["*Note: baseline has no archived `/llm-requests` traces (predates trace capture; replaying baseline is a paid run requiring an estimate and cap).*", ""]
         lines += ["| stage | calls (base/chal) | chal tokens (cached) | chal latency | base USD | chal USD | delta USD | quality/$ (base/chal) |",
@@ -1340,13 +1376,15 @@ def step_compare(ctx: Ctx, name: str) -> None:
                 f"| {label} | {c['base_calls']}/{c['chal_calls']} | {c['chal_tokens']:,} ({c['chal_cached_tokens']:,}) | "
                 f"{c['chal_duration_s']:.1f}s | {base_usd} | {chal_usd} | {delta_usd} | {qpd_str} |"
             )
-    if any(attrib[k] for k in ("retrieval", "reasoning", "error", "unanswerable_miss")):
+    if any(attrib[k] for k in ("retrieval", "reasoning", "unresolved", "error", "unanswerable_miss", "unknown")):
         lines += ["", "## Failure attribution (retrieval vs. reasoning)", "",
-                  "Rule: `retrieval` = at least one supporting document absent from recalled `document_id`s; "
-                  "`reasoning` = all supporting documents reached the model; `error` = reflect call failed; "
-                  "`unanswerable_miss` = failed to abstain on an unanswerable question.", "",
+                  "Rule: `retrieval` = all recalled items resolved and at least one supporting document was absent; "
+                  "`reasoning` = all supporting documents reached the model (via `based_on` or snapshot-resolved `tool_calls`); "
+                  "`unresolved` = some recalled items could not be mapped to a `document_id`; `error` = reflect call failed; "
+                  "`unanswerable_miss` = failed to abstain on an unanswerable question; `unknown` = row predates `tool_calls` capture.", "",
                   f"- ok: {attrib['ok']}, retrieval: {attrib['retrieval']}, reasoning: {attrib['reasoning']}, "
-                  f"error: {attrib['error']}, unanswerable_miss: {attrib['unanswerable_miss']}"]
+                  f"unresolved: {attrib['unresolved']}, error: {attrib['error']}, "
+                  f"unanswerable_miss: {attrib['unanswerable_miss']}, unknown: {attrib['unknown']}"]
     write_atomic(out / "compare.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
 

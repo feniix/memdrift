@@ -3,7 +3,6 @@ set per document, question or page, plus the noise floor (§9) and paired challe
 
 from __future__ import annotations
 
-import json
 import math
 import statistics
 
@@ -184,40 +183,79 @@ def compare(base: dict, chal: dict, alpha: float = 0.05, clusters: dict[str, str
     return rows
 
 
-def _extract_document_ids(obj) -> set[str]:
-    """Recursively collect exact `document_id` string values from `based_on` and `tool_calls`."""
-    found: set[str] = set()
+def _resolve_recalled_docs(obj, memory_to_docs: dict[str, set[str]], text_to_docs: dict[str, set[str]]) -> tuple[set[str], bool]:
+    """Recursively resolve recalled items in `based_on` and `tool_calls` to `document_id`s.
+
+    In Hindsight v1.3.1, reflect strips `document_id` from tool results (`_UNREAD_RESULT_FIELDS`),
+    keeping `id` and `text` (and `source_fact_ids` on observations). Returns `(resolved_docs, has_unresolved)`."""
+    docs: set[str] = set()
+    unresolved = False
     if isinstance(obj, dict):
         did = obj.get("document_id")
         if isinstance(did, str) and did:
-            found.add(did)
-        for v in obj.values():
-            found |= _extract_document_ids(v)
+            docs.add(did)
+        elif "text" in obj and isinstance(obj.get("text"), str) and (
+            "id" in obj or "type" in obj or "fact_type" in obj or "name" in obj
+        ):
+            matched: set[str] = set()
+            mid = obj.get("id")
+            if isinstance(mid, str) and mid in memory_to_docs:
+                matched |= memory_to_docs[mid]
+            for sfid in obj.get("source_fact_ids") or []:
+                if isinstance(sfid, str) and sfid in memory_to_docs:
+                    matched |= memory_to_docs[sfid]
+            txt = obj["text"].strip()
+            if txt in text_to_docs:
+                matched |= text_to_docs[txt]
+            if matched:
+                docs |= matched
+            else:
+                unresolved = True
+        for k, v in obj.items():
+            if k in ("document_id", "text"):
+                continue
+            d2, u2 = _resolve_recalled_docs(v, memory_to_docs, text_to_docs)
+            docs |= d2
+            unresolved = unresolved or u2
     elif isinstance(obj, list):
         for item in obj:
-            found |= _extract_document_ids(item)
-    return found
+            d2, u2 = _resolve_recalled_docs(item, memory_to_docs, text_to_docs)
+            docs |= d2
+            unresolved = unresolved or u2
+    return docs, unresolved
 
 
 def answer_attribution(answer_row: dict, label_row: dict, supporting_documents: list[str], *,
-                       unanswerable: bool = False) -> str:
+                       unanswerable: bool = False, memory_to_docs: dict[str, set[str]] | None = None,
+                       text_to_docs: dict[str, set[str]] | None = None) -> str:
     """Attribute a reflect answer outcome:
     - `error`: the reflect call itself failed (HTTP/timeout error);
     - `ok`: strict accuracy == 1.0;
     - `unanswerable_miss`: failed to abstain on an unanswerable question;
-    - `retrieval`: at least one supporting document was absent from recalled `document_id`s;
-    - `reasoning`: all supporting documents reached the model yet the answer failed."""
+    - `unknown`: row predates `tool_calls` capture;
+    - `reasoning`: all supporting documents reached the model yet the answer failed;
+    - `unresolved`: some recalled items (observations/mental models/stripped tool results) could not
+      be mapped back to a document_id and not all supporting documents were resolved;
+    - `retrieval`: all recalled items resolved and at least one supporting document was absent."""
     if answer_row.get("error"):
         return "error"
     if answer_measures(label_row, unanswerable=unanswerable)["strict"] == 1.0:
         return "ok"
     if unanswerable:
         return "unanswerable_miss"
+    if "tool_calls" not in answer_row:
+        return "unknown"
     gold = set(supporting_documents or [])
     if not gold:
         return "reasoning"
-    seen = _extract_document_ids(answer_row.get("based_on")) | _extract_document_ids(answer_row.get("tool_calls"))
-    return "reasoning" if gold <= seen else "retrieval"
+    m_map = memory_to_docs or {}
+    t_map = text_to_docs or {}
+    d_based, u_based = _resolve_recalled_docs(answer_row.get("based_on"), m_map, t_map)
+    d_tools, u_tools = _resolve_recalled_docs(answer_row.get("tool_calls"), m_map, t_map)
+    seen = d_based | d_tools
+    if gold <= seen:
+        return "reasoning"
+    return "unresolved" if (u_based or u_tools) else "retrieval"
 
 
 def trace_cost_by_stage(traces_by_stage: dict[str, tuple[list[dict], bool]],

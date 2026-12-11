@@ -339,3 +339,38 @@ def test_resumed_reflect_uses_earliest_kept_answer_started_for_trace_window(tmp_
     r = Replay(WindowBench(), out, sleep=lambda s: None)
     r.reflect("b", [{"id": "q1", "question": "Q1?"}, {"id": "q2", "question": "Q2?"}], "reflect-b.json")
     assert windows and windows[0][0] == "2026-12-01T10:00:00+00:00"
+
+
+def test_consolidation_includes_consolidation_dedup_and_retries_failed_traces_without_failing_stage(tmp_path):
+    class ConsBench(FakeBench):
+        fail_traces = True
+
+        def llm_requests(self, bank, *, start_date=None, end_date=None, operation=None, call_type="llm", page=500):
+            if self.fail_traces:
+                raise RuntimeError("HTTP 503")
+            return [
+                {"id": "c1", "operation": "consolidation", "scope": "consolidation", "model": "gemini-4-neon",
+                 "status": "success", "input_tokens": 1000, "cached_tokens": 0, "output_tokens": 100, "duration_ms": 200},
+                {"id": "c2", "operation": "consolidation_dedup", "scope": "consolidation_dedup", "model": "gemini-4-neon",
+                 "status": "success", "input_tokens": 500, "cached_tokens": 0, "output_tokens": 50, "duration_ms": 100},
+                {"id": "other", "operation": "reflect", "scope": "reflect", "model": "gemini-4-neon",
+                 "status": "success", "input_tokens": 9999, "cached_tokens": 0, "output_tokens": 999, "duration_ms": 999},
+            ]
+
+    bench = ConsBench()
+    out = tmp_path / "out"
+    r = Replay(bench, out, sleep=lambda s: None)
+    # First run: trace fetch fails, yet consolidate still saves cleanly and does not raise.
+    r.consolidate("v1::x", "consolidate-x.json")
+    assert (out / "consolidate-x.json").exists()
+    assert json.loads((out / "traces/consolidation-x.json").read_text())["error"]
+
+    # Corrupt trace file must not fail a rerun either; once trace endpoint recovers, rerun re-archives both consolidation & consolidation_dedup.
+    (out / "traces/consolidation-x.json").write_text("{corrupt json")
+    bench.fail_traces = False
+    bench.calls.clear()
+    r.consolidate("v1::x", "consolidate-x.json")
+    assert bench.calls == []  # consolidation itself was NOT re-run
+    rec = json.loads((out / "traces/consolidation-x.json").read_text())
+    assert rec["error"] is None and rec["totals"]["calls"] == 2
+    assert {s["operation"] for s in rec["summaries"]} == {"consolidation", "consolidation_dedup"}

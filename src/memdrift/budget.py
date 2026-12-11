@@ -15,22 +15,54 @@ import json
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 # USD per million tokens. Thinking tokens bill as output. Check against the provider's price
 # page before each evaluation; the estimate is only as good as these numbers.
-PRICES = {  # USD per 1M tokens, ai.google.dev pricing page (updated 2026-10-27; cached = 25% of input)
-    "gemini-4-neon": {"in": 3.00, "cached": 0.75, "out": 15.00},
-    "gemini-4-hydrogen": {"in": 1.50, "cached": 0.375, "out": 7.50},
-    "gemini-3.8-flash": {"in": 0.75, "cached": 0.1875, "out": 3.75},  # until 2026-12-31; $1.50 / $7.50 from 2027-01-01
+# Cached input defaults to `in` unless explicitly set in `$MEMDRIFT_HOME/prices.toml` or challenger `.conf`.
+PRICES = {  # USD per 1M tokens, ai.google.dev pricing page (updated 2026-10-27)
+    "gemini-4-neon": {"in": 3.00, "out": 15.00},
+    "gemini-4-hydrogen": {"in": 1.50, "out": 7.50},
+    "gemini-3.8-flash": {"in": 0.75, "out": 3.75},  # until 2026-12-31; $1.50 / $7.50 from 2027-01-01
 }
 
-# Default token prices for `/llm-requests` trace USD accounting (DESIGN 2026-12-10 §2).
-# Only cited prices live here; other models report raw token counts with `price_status="price: unset"`
-# unless the challenger `.conf` supplies `INPUT_USD` / `CACHED_USD` / `OUTPUT_USD`.
-MODEL_PRICES: dict[str, dict[str, float]] = dict(PRICES)
+
+def is_non_llm_trace(entry: dict) -> bool:
+    """True for embedding or rerank calls traced alongside LLM calls in Hindsight v1.3.1."""
+    scope = str(entry.get("scope") or "")
+    return scope == "rerank" or scope.startswith("embedding_")
+
+
+def load_prices(home: Path | None = None) -> dict[str, dict[str, float]]:
+    """Verified default prices merged with optional `$MEMDRIFT_HOME/prices.toml` overrides.
+
+    Example `$MEMDRIFT_HOME/prices.toml`:
+        [models."gpt-6.1-sol"]
+        in = 2.50
+        cached = 0.25
+        out = 10.00
+    """
+    table: dict[str, dict[str, float]] = {k: dict(v) for k, v in PRICES.items()}
+    if home is None:
+        return table
+    path = Path(home) / "prices.toml"
+    if not path.exists():
+        return table
+    try:
+        raw = tomllib.loads(path.read_text())
+    except Exception as e:
+        print(f"warning: ignoring invalid {path}: {e}", file=sys.stderr)
+        return table
+    for model, entry in (raw.get("models") or {}).items():
+        if isinstance(entry, dict) and "in" in entry and "out" in entry:
+            p = {"in": float(entry["in"]), "out": float(entry["out"])}
+            if "cached" in entry:
+                p["cached"] = float(entry["cached"])
+            table[model] = p
+    return table
 
 
 def _lookup_price(model: str, prices: dict[str, dict[str, float]]) -> dict[str, float] | None:
@@ -42,9 +74,10 @@ def _lookup_price(model: str, prices: dict[str, dict[str, float]]) -> dict[str, 
     return prices.get(short)
 
 
-def _model_matches(call_model: str, target_model: str) -> bool:
+def _model_matches(call_model: str, target_model: str | None) -> bool:
+    """Match a traced model against a challenger `.conf` MODEL. Never matches when target_model is empty."""
     if not target_model:
-        return True
+        return False
     return call_model == target_model or call_model.rsplit("/", 1)[-1] == target_model.rsplit("/", 1)[-1]
 
 
@@ -54,11 +87,10 @@ def trace_cost_usd(summaries: list[dict], prices: dict[str, dict[str, float]] | 
     """Compute token totals, latency and USD from `/llm-requests` LLM summary entries.
 
     Embedding/rerank scopes are excluded defensively. Empty summaries or trace fetch errors return
-    `usd=None, price_status="no traces"` (never $0). When `override` is given with `override_model`,
-    it applies only to calls matching that model; unlisted models return `price_status="price: unset"`."""
-    table = prices if prices is not None else MODEL_PRICES
-    llm_rows = [s for s in summaries if str(s.get("scope") or "") != "rerank"
-                and not str(s.get("scope") or "").startswith("embedding_")]
+    `usd=None, price_status="no traces"` (never $0). `override` applies ONLY to calls matching
+    `override_model` (never when `override_model` is empty); unlisted models return `"price: unset"`."""
+    table = prices if prices is not None else PRICES
+    llm_rows = [s for s in summaries if not is_non_llm_trace(s)]
     base = {
         "calls": len(llm_rows),
         "input_tokens": sum(int(s.get("input_tokens") or 0) for s in llm_rows),
@@ -73,7 +105,7 @@ def trace_cost_usd(summaries: list[dict], prices: dict[str, dict[str, float]] | 
     unpriced: set[str] = set()
     for s in llm_rows:
         m = str(s.get("model") or "")
-        if override is not None and _model_matches(m, override_model or ""):
+        if override is not None and _model_matches(m, override_model):
             p = override
         else:
             p = _lookup_price(m, table)
