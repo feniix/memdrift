@@ -114,9 +114,14 @@ _Avoid_: recall (on its own)
 
 **Gold question**:
 A benchmark question drafted from the reference with answer nuggets, supporting documents (empty
-when unanswerable) and an outdated list, graded for strict accuracy. Distinct from reflect/page
-queries and synthetic probes.
+when unanswerable) and an outdated list, covering multi-doc, identifier, current-state and
+unanswerable mixes. Distinct from reflect/page queries and synthetic probes.
 _Avoid_: test question, eval prompt
+
+**Query**:
+A reflect or knowledge-page prompt drafted from the reference (or reused from production page
+definitions) to test synthesis and page refresh alongside gold questions.
+_Avoid_: prompt, question (when distinguishing from gold questions)
 
 **Claim**:
 One atomic assertion taken from an observation, knowledge page, mental model or reflect answer

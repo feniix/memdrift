@@ -718,9 +718,11 @@ running (§11).
 
 1. **Tiered `Screen` → full-corpus runs with statistical early stopping.** Each corpus version
    defines a fixed, versioned, stratified **Screen** (`screen-v1`, ~25–40 docs / ~60 questions).
-   Challengers run on the Screen first and stop early **only** when a one-sided paired test
-   (`p < 0.05`) shows the configuration is worse than a primary margin, or when it fails a
-   deterministic Recall or failed-answer gate. A Screen can only reject, never recommend.
+   Challengers run on the Screen first and stop early **only** when a Holm-corrected one-sided
+   paired test across the screened primary measures (`p < 0.05`) shows the configuration is worse
+   than a primary margin, when it fails a deterministic Recall gate, or when it trips the
+   failed-answer gate (`> 0` failed or empty answers after retry unless `ALLOW_FAILED=1`, matching
+   `challenge.sh`). A Screen can only reject, never recommend.
 2. **Isolated-stage defaults.** `recall` runs with `HINDSIGHT_API_LLM_PROVIDER=none`; `reflect`
    runs on a copy of baseline `run2`'s volume with `WORKER=false`; full-corpus replays (`MODE=all`)
    run only when `retain` or `consolidation` changes and after passing the Screen.

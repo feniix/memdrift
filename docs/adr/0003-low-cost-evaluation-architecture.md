@@ -7,9 +7,11 @@ against Claude subscription limits), and corpus reference building (~$120 on `co
 
 1. **Tiered `Screen` → full-corpus challenger execution with statistical early stopping.** Every
    corpus version defines a versioned, stratified **Screen** (`screen-v1`). Challengers run on the
-   Screen first and stop early only when a one-sided paired test (`p < 0.05`) shows the
-   configuration is worse than a primary margin, or when it fails a deterministic Recall or
-   answer-failure gate. A Screen can only reject, never recommend on its own.
+   Screen first and stop early only when a Holm-corrected one-sided paired test across the screened
+   primary measures (`p < 0.05`) shows the configuration is worse than a primary margin, when it
+   fails a deterministic Recall gate, or when it trips the failed-answer gate (`> 0` failed or
+   empty answers after retry unless `ALLOW_FAILED=1`). A Screen can only reject, never recommend
+   on its own.
 2. **Versioned 3-tier scoring cascade (`stage-labels-v3`), PPI-calibrated.** Rather than mutating
    the frozen `stage-labels-v2` rubric, the cascade ships as a new rubric version requiring its own
    pilot and agreement check against `stage-labels-v2` (`DESIGN.md` §7): deterministic code first,
