@@ -45,8 +45,10 @@ Challengers (challenge.sh runs these in order):
   reflect-only --challenger NAME --base runN   isolated reflect on baseline runN's banks
   recall-only [--challenger NAME] --base runN [--recall-budget mid] [--recall-max-tokens 16000] [--recall-config-hash HASH]
                                           isolated zero-LLM recall on baseline runN's consolidated snapshots
-  score --challenger NAME                 Claude labels the challenger's outputs
+  score --challenger NAME [--screen]      Claude labels the challenger's outputs
   compare --challenger NAME               paired comparison with the baseline -> ../challengers/NAME/score/<rubric>/compare.{json,md}
+  screen-select                           build/freeze corpus-v1/screen-v1.json (~30 docs in complete chains, ~60 stratified Qs)
+  screen-check --challenger NAME          evaluate screen-v1 early-stop gates (exits 3 on reject, 0 on proceed_to_full)
 Maintenance:
   migrate-nugget-recall [--apply]         rename legacy labels/*/run*/recall/ -> nugget_recall/ (dry-run unless --apply)
 
@@ -65,7 +67,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import audit, budget, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, stats
+from . import audit, budget, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, screen, stats
 from .approvals import from_labels, to_label_items
 from .budget import Estimate, Ledger, gemini_cost
 from .cache import Cache, write_atomic
@@ -719,7 +721,22 @@ def step_freeze_live(ctx: Ctx) -> None:
     save(out, live)
 
 
-def step_replay(ctx: Ctx, run: str, only: list[str], out: Path | None = None) -> None:
+def _load_screen(ctx: Ctx) -> dict:
+    path = ctx.root / f"{screen.SCREEN_VERSION}.json"
+    if path.exists():
+        return load(path)
+    s = screen.build_screen(documents(ctx), load(ctx.root / "changes/confirmed.json"),
+                            load(ctx.root / "questions/confirmed.json"))
+    save(path, s)
+    return s
+
+
+def step_screen_select(ctx: Ctx) -> None:
+    s = _load_screen(ctx)
+    print(f"{s['version']}: {len(s['documents'])} docs, {len(s['questions'])} questions -> {ctx.root / (s['version'] + '.json')}")
+
+
+def step_replay(ctx: Ctx, run: str, only: list[str], out: Path | None = None, *, screen_mode: bool = False) -> None:
     """Replay the corpus into fresh bench banks (DESIGN.md §9): retain in date order, snapshot,
     consolidate, snapshot, pages, reflect; then the probes on copies of the consolidated banks."""
     live = load(ctx.root / "live.json")
@@ -727,13 +744,23 @@ def step_replay(ctx: Ctx, run: str, only: list[str], out: Path | None = None) ->
     docs = documents(ctx)
     qs = load(ctx.root / "questions/confirmed.json")
     prb = load(ctx.root / "probes/confirmed.json")
+    if screen_mode:
+        sc = _load_screen(ctx)
+        sdocs = {tuple(x) for x in sc["documents"]}
+        sqs = set(sc["questions"])
+        docs = [d for d in docs if (d["bank"], d["id"]) in sdocs]
+        qs = [q for q in qs if q["id"] in sqs]
+        prb = []  # probes are diagnostic only, not part of screen-v1 early stopping
     r = replay.Replay(replay.Bench(), out)
     banks = [b for b in sorted(live) if not only or replay.short(b) in only]
     for b in banks:
-        name = f"v1-{run}::{replay.short(b)}"
+        bdocs = [d for d in docs if d["bank"] == b]
+        bqs = [{**q} for q in qs if q["bank"] == b]
+        if screen_mode and not bdocs:
+            continue
+        name = f"v1-{run}-screen::{replay.short(b)}" if screen_mode else f"v1-{run}::{replay.short(b)}"
         print(f"== {b} -> {name}", flush=True)
-        r.run_bank(b, name, [d for d in docs if d["bank"] == b], live[b]["config"], live[b]["pages"],
-                   [{**q} for q in qs if q["bank"] == b])
+        r.run_bank(b, name, bdocs, live[b]["config"], live[b]["pages"], bqs)
     for b in banks:
         ps = [p for p in prb if p["source_bank"] == b]
         if not ps:
@@ -750,7 +777,7 @@ def step_replay(ctx: Ctx, run: str, only: list[str], out: Path | None = None) ->
 PILOT_RUNS = ("run1", "run2")
 
 
-def _pilot_inputs(ctx: Ctx, full: bool = False, base: Path | None = None) -> dict:
+def _pilot_inputs(ctx: Ctx, full: bool = False, base: Path | None = None, *, screen_mode: bool = False) -> dict:
     out = ctx.root.parent / "pilot-v1"
     base = base or ctx.root.parent / "baseline-v1"
     docs = documents(ctx)
@@ -760,6 +787,15 @@ def _pilot_inputs(ctx: Ctx, full: bool = False, base: Path | None = None) -> dic
     if full:  # the scorable units come from the baseline, so every configuration is scored on the same ones
         pages = {b: load(ctx.root.parent / "baseline-v1" / "run1" / f"pages-{pilot.short(b)}.json")["pages"] for b in live}
         sample = pilot.full_sample(docs, refs, qs, pages)
+        if screen_mode:
+            sc = _load_screen(ctx)
+            sdocs = {tuple(x) for x in sc["documents"]}
+            sqs = set(sc["questions"])
+            sample = {
+                "documents": [d for d in sample["documents"] if tuple(d) in sdocs],
+                "questions": [q for q in sample["questions"] if q in sqs],
+                "pages": sample["pages"],
+            }
     elif (out / "sample.json").exists():
         sample = load(out / "sample.json")
     else:
@@ -772,11 +808,12 @@ def _pilot_inputs(ctx: Ctx, full: bool = False, base: Path | None = None) -> dic
 
 
 def pilot_jobs(ctx: Ctx, full: bool = False, fact_batch: int = labels.FACT_BATCH,
-               obs_batch: int = labels.OBS_BATCH, base: Path | None = None, runs=PILOT_RUNS) -> list[dict]:
+               obs_batch: int = labels.OBS_BATCH, base: Path | None = None, runs=PILOT_RUNS, *,
+               screen_mode: bool = False) -> list[dict]:
     """Every labelling unit, for one judge: {key, stage, chars, run(judge) -> labels}. The pilot's
     sample by default; with full, every document, question and scorable page (phase 5). Stages
     whose outputs a run lacks (an isolated reflect run has no snapshots or pages) are skipped."""
-    I = _pilot_inputs(ctx, full, base)
+    I = _pilot_inputs(ctx, full, base, screen_mode=screen_mode)
     refs, jobs = I["refs"], []
     nug = {n["id"]: n for r in refs.values() for n in r["nuggets"]}
     for run in runs:
@@ -832,7 +869,10 @@ def pilot_jobs(ctx: Ctx, full: bool = False, fact_batch: int = labels.FACT_BATCH
             q = I["questions"][qid]
             sb = pilot.short(q["bank"])
             if sb not in answers:
-                answers[sb] = {a["id"]: a for a in load(I["base"] / run / f"reflect-{sb}.json")["answers"]}
+                rpath = I["base"] / run / f"reflect-{sb}.json"
+                answers[sb] = {a["id"]: a for a in load(rpath)["answers"]} if rpath.exists() else {}
+            if qid not in answers[sb]:
+                continue
             a = answers[sb][qid]
             src = pilot.sources_text(a.get("based_on"))
             ns = [nug[x] for x in q.get("answer_nuggets", []) if x in nug]
@@ -1085,11 +1125,13 @@ def step_spot_labels(ctx: Ctx) -> None:
 SCORE_FACT_BATCH, SCORE_OBS_BATCH = 60, 25  # phase 5 batches: the frozen rubric's wording, fewer calls
 
 
-def _source(ctx: Ctx, name: str | None) -> tuple[Path, Path, tuple[str, ...]]:
+def _source(ctx: Ctx, name: str | None, *, screen_mode: bool = False) -> tuple[Path, Path, tuple[str, ...]]:
     """Where a configuration's outputs and labels live: the baseline (name None) or a challenger."""
     if name is None:
         return ctx.root.parent / "baseline-v1", ctx.root.parent / "score-v1" / labels.RUBRIC_VERSION, PILOT_RUNS
     out = ctx.root.parent / "challengers" / name
+    if screen_mode:
+        out = out / screen.SCREEN_VERSION
     runs = tuple(r for r in PILOT_RUNS if (out / r).is_dir())
     return out, out / "score" / labels.RUBRIC_VERSION, runs
 
@@ -1098,13 +1140,14 @@ def _score_dir(ctx: Ctx) -> Path:
     return _source(ctx, None)[1]
 
 
-def step_score(ctx: Ctx, name: str | None = None) -> None:
+def step_score(ctx: Ctx, name: str | None = None, *, screen_mode: bool = False) -> None:
     """Claude labels every unit of a configuration's runs (the baseline by default, or challenger
     NAME) with the frozen rubric. Subscription calls only, no Gemini. Resumable."""
     assert labels.rubric_hash() == labels.FROZEN_RUBRIC
-    base, sdir, runs = _source(ctx, name)
+    base, sdir, runs = _source(ctx, name, screen_mode=screen_mode)
     _check_unmigrated_nugget_recall(sdir / "labels")
-    jobs = pilot_jobs(ctx, full=True, fact_batch=SCORE_FACT_BATCH, obs_batch=SCORE_OBS_BATCH, base=base, runs=runs)
+    jobs = pilot_jobs(ctx, full=True, fact_batch=SCORE_FACT_BATCH, obs_batch=SCORE_OBS_BATCH,
+                      base=base, runs=runs, screen_mode=screen_mode)
     out = sdir / "labels" / "claude"
     judge = ctx.claude()
     todo = [j for j in jobs if not (out / f"{j['key']}.json").exists()]
@@ -1128,11 +1171,11 @@ def step_score(ctx: Ctx, name: str | None = None) -> None:
         sys.exit(1)
 
 
-def unit_measures(ctx: Ctx, name: str | None = None) -> dict:
+def unit_measures(ctx: Ctx, name: str | None = None, *, screen_mode: bool = False) -> dict:
     """{(run, stage, measure): {unit: value}} from a configuration's labels."""
-    base, sdir, runs = _source(ctx, name)
+    base, sdir, runs = _source(ctx, name, screen_mode=screen_mode)
     _check_unmigrated_nugget_recall(sdir / "labels")
-    I = _pilot_inputs(ctx, full=True, base=base)
+    I = _pilot_inputs(ctx, full=True, base=base, screen_mode=screen_mode)
     lab = sdir / "labels" / "claude"
     safe_doc = {safe(i): (b, i) for (b, i) in I["docs"]}
     per: dict = {}
@@ -1152,7 +1195,10 @@ def unit_measures(ctx: Ctx, name: str | None = None) -> dict:
             snaps: dict = {}
             for b, d in I["sample"]["documents"]:
                 if b not in snaps:
-                    snaps[b] = pilot.snapshot(I["base"] / run / "snapshots" / f"{pilot.short(b)}-consolidated.zip")
+                    sp = I["base"] / run / "snapshots" / f"{pilot.short(b)}-consolidated.zip"
+                    snaps[b] = pilot.snapshot(sp) if sp.exists() else None
+                if snaps[b] is None:
+                    continue
                 mine = [obs[o["id"]] for o in pilot.observations_for(snaps[b], d) if o["id"] in obs]
                 if mine:
                     put(run, "observations", d, measures.observation_measures(mine))
@@ -1389,22 +1435,57 @@ def step_compare(ctx: Ctx, name: str) -> None:
     print("\n".join(lines))
 
 
-def step_reflect_only(ctx: Ctx, name: str, base: str) -> None:
+def step_screen_check(ctx: Ctx, name: str) -> None:
+    """Evaluate a challenger's `screen-v1` run against baseline (ADR 0003). Exits 3 on reject, 0 on proceed_to_full."""
+    chal_root, out, runs = _source(ctx, name, screen_mode=True)
+    chal, base = unit_measures(ctx, name, screen_mode=True), unit_measures(ctx)
+    failed = 0
+    for run in runs:
+        for f in (chal_root / run).glob("reflect-*.json"):
+            failed += sum(1 for a in load(f).get("answers", []) if a.get("error") or not (a.get("answer") or "").strip())
+        for f in (chal_root / run / "recall").glob("recall-*.json"):
+            failed += sum(1 for r in load(f).get("results", []) if r.get("error"))
+    res = screen.evaluate_screen(base, chal, failed_answers=failed, allow_failed=os.environ.get("ALLOW_FAILED") == "1")
+    save(out / "screen.json", res)
+    lines = [f"# {name} — {res['version']}: {res['decision']}", "", res["note"], ""]
+    if res["reasons"]:
+        lines += ["## Rejection reasons", *(f"- {r}" for r in res["reasons"]), ""]
+    if res["measures"]:
+        lines += ["| primary measure | n | baseline | challenger | diff | margin | p (one-sided) | p (Holm) | rejected |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        for k, r in res["measures"].items():
+            lines.append(
+                f"| {k} | {r['n']} | {r['mean_base']:.3f} | {r['mean_chal']:.3f} | {r['mean_diff']:+.3f} | "
+                f"{r['margin']:.2f} | {r['p_one_sided']:.3f} | {r['p_holm']:.3f} | {'YES' if r['rejected'] else 'no'} |"
+            )
+    write_atomic(out / "screen.md", "\n".join(lines) + "\n")
+    print("\n".join(lines))
+    if res["decision"] == "reject":
+        sys.exit(3)
+
+
+def step_reflect_only(ctx: Ctx, name: str, base: str, *, screen_mode: bool = False) -> None:
     """Isolated reflect run (DESIGN.md §9): a challenger answers every scored question on
     the baseline's finished banks (v1-BASE::*, pages included; probes are not scored, so not asked).
     The bench must already run the challenger on the reflect role over a copy of BASE's volume
     (challenge.sh does both). Banks run in parallel; a rerun asks again only failed answers."""
     live = load(ctx.root / "live.json")
     qs = load(ctx.root / "questions/confirmed.json")
-    r = replay.Replay(replay.Bench(), _source(ctx, name)[0] / base)
+    if screen_mode:
+        sqs = set(_load_screen(ctx)["questions"])
+        qs = [q for q in qs if q["id"] in sqs]
+    r = replay.Replay(replay.Bench(), _source(ctx, name, screen_mode=screen_mode)[0] / base)
 
     def one(b):
+        bqs = [dict(q) for q in qs if q["bank"] == b]
+        if not bqs:
+            return
         sb = replay.short(b)
-        r.reflect(f"v1-{base}::{sb}", [dict(q) for q in qs if q["bank"] == b], f"reflect-{sb}.json")
+        r.reflect(f"v1-{base}::{sb}", bqs, f"reflect-{sb}.json")
         print(f"  done {b}", flush=True)
 
     _parallel(one, sorted(live), workers=5)
-    print(f"reflect-only {name} on {base} done")
+    print(f"reflect-only {name} on {base} ({'screen-v1' if screen_mode else 'full'}) done")
 
 
 def run_recall_bank(bench, out: Path, bank: str, target: str, snap: Path, expected_docs: int,
@@ -1430,7 +1511,7 @@ def run_recall_bank(bench, out: Path, bank: str, target: str, snap: Path, expect
 
 
 def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mid", max_tokens: int = 16000,
-                     config_hash: str = "") -> None:
+                     config_hash: str = "", screen_mode: bool = False) -> None:
     """Isolated zero-LLM Recall stage (ADR 0002): verifies zero-LLM isolation on the running bench,
     imports each bank's archived consolidated snapshot from baseline `base` into a config-scoped
     bank, verifies document & observation counts, queries all scorable answerable questions, and
@@ -1438,8 +1519,11 @@ def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mi
     live = load(ctx.root / "live.json")
     docs = documents(ctx)
     qs = load(ctx.root / "questions/confirmed.json")
+    if screen_mode:
+        sqs = set(_load_screen(ctx)["questions"])
+        qs = [q for q in qs if q["id"] in sqs]
     snap_dir = _source(ctx, None)[0] / base / "snapshots"
-    out = _source(ctx, name or None)[0] / base
+    out = _source(ctx, name or None, screen_mode=screen_mode)[0] / base
     bench = replay.Bench()
     bench.verify_recall_isolation()
     cfg_hash = config_hash or bench.recall_env_hash(budget, max_tokens)
@@ -1478,7 +1562,8 @@ def main(argv=None) -> None:
     ap.add_argument("--recall-max-tokens", type=int, default=16000, help="recall-only: recall max_tokens (default 16000)")
     ap.add_argument("--recall-config-hash", default="", help="recall-only: hash of bench/recall settings (default: computed from bench env)")
     ap.add_argument("--apply", action="store_true", help="migrate-nugget-recall: actually rename directories (default dry-run)")
-    ap.add_argument("--challenger", default="", help="replay / reflect-only / recall-only / score / compare: challenger name "
+    ap.add_argument("--screen", action="store_true", help="replay / reflect-only / recall-only / score: run on screen-v1 subset")
+    ap.add_argument("--challenger", default="", help="replay / reflect-only / recall-only / score / compare / screen-check: challenger name "
                                                      "(outputs under ../challengers/NAME)")
     ap.add_argument("--banks", default="", help="replay only: comma-separated bank short names (default all)")
     a = ap.parse_args(argv)
@@ -1525,16 +1610,20 @@ def main(argv=None) -> None:
         step_freeze_live(ctx)
     elif s == "replay":
         step_replay(ctx, a.run, [x for x in a.banks.split(",") if x],
-                    _source(ctx, a.challenger)[0] if a.challenger else None)
+                    _source(ctx, a.challenger, screen_mode=a.screen)[0] if a.challenger else None, screen_mode=a.screen)
     elif s == "reflect-only":
-        step_reflect_only(ctx, a.challenger, a.base)
+        step_reflect_only(ctx, a.challenger, a.base, screen_mode=a.screen)
     elif s == "recall-only":
         step_recall_only(ctx, a.challenger or None, a.base, budget=a.recall_budget, max_tokens=a.recall_max_tokens,
-                         config_hash=a.recall_config_hash)
+                         config_hash=a.recall_config_hash, screen_mode=a.screen)
+    elif s == "screen-select":
+        step_screen_select(ctx)
+    elif s == "screen-check":
+        step_screen_check(ctx, a.challenger)
     elif s == "migrate-nugget-recall":
         step_migrate_nugget_recall(ctx, apply=a.apply)
     elif s == "score":
-        step_score(ctx, a.challenger or None)
+        step_score(ctx, a.challenger or None, screen_mode=a.screen)
     elif s == "compare":
         step_compare(ctx, a.challenger)
     elif s == "noise":

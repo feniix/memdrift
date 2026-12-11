@@ -20,6 +20,7 @@
 #   INPUT_USD=...      optional per-1M-token input price override for compare.md USD accounting
 #   CACHED_USD=...     optional per-1M-token cached input price override (defaults to INPUT_USD)
 #   OUTPUT_USD=...     optional per-1M-token output price override
+#   SCREEN=1           run screen-v1 first and stop early if rejected before full-corpus evaluation (ADR 0003)
 #   BASE=run2          reflect/recall mode: which baseline run's banks/snapshots to use
 # Steps (each resumes when rerun): copy or create the challenger's own database volume
 # (hindsight-chal-NAME[-RUN]-db; baseline volumes are only read), start the bench on it, run the
@@ -109,6 +110,11 @@ if missing:
 PY
   CFG_HASH=$(printf '%s\n%s\n%s\n' "$RECALL_BUDGET" "$RECALL_MAX_TOKENS" "$BENCH_ENV" | sha256sum | cut -c1-8)
   start "hindsight-chal-$NAME-recall-$CFG_HASH-db"
+  if [ "${SCREEN:-0}" = 1 ]; then
+    uv run python -u -m memdrift.build recall-only --challenger "$NAME" --base "$BASE" \
+      --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS" --recall-config-hash "$CFG_HASH" --screen
+    uv run python -u -m memdrift.build screen-check --challenger "$NAME"
+  fi
   uv run python -u -m memdrift.build recall-only --challenger "$NAME" --base "$BASE" \
     --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS" --recall-config-hash "$CFG_HASH"
   uv run python -u -m memdrift.build compare --challenger "$NAME"
@@ -123,9 +129,20 @@ if [ "$MODE" = reflect ]; then
     docker run --rm -v "hindsight-v1-$BASE-db":/from:ro -v "$VOL":/to alpine sh -c 'cp -a /from/. /to/'
   fi
   start "$VOL"
+  if [ "${SCREEN:-0}" = 1 ]; then
+    uv run python -u -m memdrift.build reflect-only --challenger "$NAME" --base "$BASE" --screen
+    uv run python -u -m memdrift.build score --challenger "$NAME" --screen
+    uv run python -u -m memdrift.build screen-check --challenger "$NAME"
+  fi
   uv run python -u -m memdrift.build reflect-only --challenger "$NAME" --base "$BASE"
 else
   [ ${#RUNS[@]} -gt 0 ] || RUNS=(run1)
+  if [ "${SCREEN:-0}" = 1 ]; then
+    start "hindsight-chal-$NAME-screen-db"
+    uv run python -u -m memdrift.build replay --challenger "$NAME" --run "${RUNS[0]}" --screen
+    uv run python -u -m memdrift.build score --challenger "$NAME" --screen
+    uv run python -u -m memdrift.build screen-check --challenger "$NAME"
+  fi
   for RUN in "${RUNS[@]}"; do
     start "hindsight-chal-$NAME-$RUN-db"
     uv run python -u -m memdrift.build replay --challenger "$NAME" --run "$RUN"
