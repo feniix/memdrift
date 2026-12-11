@@ -145,12 +145,22 @@ LOWER_IS_BETTER = {"facts.hallucination", "facts.missed_change", "facts.untimed_
                    "observations.wrong_merge", "answer.not_attempted", "page.contradicted", "page.outdated_claims"}
 COUNTS = {"facts.facts", "observations.observations", "page.claims",
           "recall.documents_returned", "recall_obs.documents_returned"}  # reported, never judged better or worse
+# Non-inferiority margins for Recall stage primary measures (ADR 0002 / DESIGN 2026-12-10 §1).
+PRIMARY_MARGINS = {"recall.ndcg_at_10": 0.03, "recall.recall_at_10": 0.05}
+# Secondary and diagnostic IR measures are reported alongside primaries without entering the Holm family.
+SECONDARY = {
+    "recall.map_at_10", "recall.mrr", "recall.hit_at_10", "recall.r_precision",
+    "recall_obs.ndcg_at_10", "recall_obs.recall_at_10", "recall_obs.map_at_10",
+    "recall_obs.mrr", "recall_obs.hit_at_10", "recall_obs.r_precision",
+}
 
 
 def compare(base: dict, chal: dict, alpha: float = 0.05) -> dict:
     """Challenger vs baseline from {(run, stage, measure): {unit: value}}. Units pair within the same
     run (a challenger's runN is built on, or replays like, baseline runN) and pool over runs.
-    Holm-corrected paired permutation p over the judged measures; verdict better / worse / n.s."""
+    Holm-corrected paired permutation p over primary judged measures (counts, secondary IR metrics
+    and observation-inclusive diagnostics stay outside the Holm family); non-inferiority margins
+    are evaluated for measures in PRIMARY_MARGINS."""
     rows = {}
     for key in sorted({f"{s}.{m}" for (_, s, m) in chal}):
         s, m = key.split(".", 1)
@@ -166,10 +176,17 @@ def compare(base: dict, chal: dict, alpha: float = 0.05) -> dict:
             continue
         d = [y - x for x, y in zip(b, c)]
         sd = statistics.stdev(d)
-        rows[key] = {"n": len(d), "mean_run1": statistics.fmean(b), "mean_run2": statistics.fmean(c),
-                     "mean_diff": statistics.fmean(d), "sd_diff": sd,
-                     "p": stats.paired_permutation(d, n_perm=20_000) if sd > 0 else (1.0 if not any(d) else 0.0)}
-    judged = [k for k in rows if k not in COUNTS]
+        row = {"n": len(d), "mean_run1": statistics.fmean(b), "mean_run2": statistics.fmean(c),
+               "mean_diff": statistics.fmean(d), "sd_diff": sd,
+               "p": stats.paired_permutation(d, n_perm=20_000) if sd > 0 else (1.0 if not any(d) else 0.0)}
+        if key in PRIMARY_MARGINS:
+            margin = PRIMARY_MARGINS[key]
+            # Non-inferiority: challenger is no worse than baseline - margin (lower 95% normal bound).
+            se = sd / math.sqrt(len(d)) if sd > 0 else 0.0
+            row["margin"] = margin
+            row["within_margin"] = (row["mean_diff"] - 1.6448536269514722 * se) >= -margin
+        rows[key] = row
+    judged = [k for k in rows if k not in COUNTS and k not in SECONDARY]
     for k, ph in zip(judged, stats.holm([rows[k]["p"] for k in judged])):
         r = rows[k]
         r["p_holm"] = ph
@@ -178,4 +195,6 @@ def compare(base: dict, chal: dict, alpha: float = 0.05) -> dict:
     for k in rows:
         if k in COUNTS:
             rows[k].update(p_holm=rows[k]["p"], verdict="count")
+        elif k in SECONDARY:
+            rows[k].update(p_holm=None, verdict="diagnostic" if k.startswith("recall_obs.") else "secondary")
     return rows

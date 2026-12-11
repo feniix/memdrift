@@ -26,11 +26,15 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export MEMDRIFT_HOME=${MEMDRIFT_HOME:-~/.local/state/memdrift}; D=$MEMDRIFT_HOME
 CONF=$HERE/challengers/$NAME.conf
 [ -f "$CONF" ] || { echo "no $CONF"; exit 2; }
-BASE=run2; MODEL="none"; PROVIDER=""; BASE_URL=""; API_KEY_VAR=""; EXTRA_BODY=""
+BASE=run2; BASE_URL=""; API_KEY_VAR=""; EXTRA_BODY=""
 RECALL_BUDGET=mid; RECALL_MAX_TOKENS=16000; BENCH_ENV=""
 . "$CONF"
-# base.env may point every role at one endpoint (e.g. the Codex proxy), so any other provider must name its own.
-if [ "$MODE" != recall ]; then
+if [ "$MODE" = recall ]; then
+  MODEL=${MODEL:-none}
+else
+  [ -n "${MODEL:-}" ] || { echo "$CONF: MODEL is required for MODE=$MODE"; exit 2; }
+  [ -n "${PROVIDER:-}" ] || { echo "$CONF: PROVIDER is required for MODE=$MODE"; exit 2; }
+  # base.env may point every role at one endpoint (e.g. the Codex proxy), so any other provider must name its own.
   [ "$PROVIDER" = openai-codex ] || [ -n "$BASE_URL" ] || { echo "$CONF: BASE_URL is required for provider $PROVIDER"; exit 2; }
 fi
 OUT=$D/score/challengers/$NAME
@@ -69,9 +73,29 @@ start() {  # start VOL: the bench on the challenger's volume, unless it already 
 }
 cd "$HERE"
 if [ "$MODE" = recall ]; then
-  start "hindsight-chal-$NAME-recall-db"
+  if ! compgen -G "$D/score/baseline-v1/$BASE/recall/recall-*.json" >/dev/null; then
+    echo "baseline has no recall results at $D/score/baseline-v1/$BASE/recall/"
+    echo "run baseline recall first on its own volume:"
+    echo "  ROLE=RECALL WORKER=false VOL=hindsight-v1-$BASE-recall-db $HERE/bench/up.sh none && uv run python -u -m memdrift.build recall-only --base $BASE"
+    exit 1
+  fi
+  CFG_HASH=$(printf '%s\n%s\n%s\n' "$RECALL_BUDGET" "$RECALL_MAX_TOKENS" "$BENCH_ENV" | sha256sum | cut -c1-8)
+  start "hindsight-chal-$NAME-recall-$CFG_HASH-db"
   uv run python -u -m memdrift.build recall-only --challenger "$NAME" --base "$BASE" \
-    --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS"
+    --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS" --recall-config-hash "$CFG_HASH"
+  rerrs=$(python3 - "$OUT/$BASE/recall" <<'PY'
+import json, sys
+from pathlib import Path
+n = e = 0
+for f in Path(sys.argv[1]).glob("recall-*.json"):
+    for r in json.loads(f.read_text()).get("results", []):
+        n += 1; e += bool(r.get("error"))
+print(f"{e} {n}")
+PY
+  )
+  set -- $rerrs
+  echo "recall queries: $2, failed: $1"
+  [ "$1" = 0 ] || [ "${ALLOW_FAILED:-0}" = 1 ] || { echo "rerun ./challenge.sh $NAME to retry failed recall queries, or set ALLOW_FAILED=1"; exit 1; }
   uv run python -u -m memdrift.build compare --challenger "$NAME"
   exit 0
 fi

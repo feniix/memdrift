@@ -5,6 +5,7 @@ import math
 from memdrift.measures import (
     answer_measures,
     collapse_documents,
+    compare,
     fact_measures,
     noise_floor,
     nugget_recall_measures,
@@ -67,7 +68,6 @@ def test_noise_floor_pairs_units_present_in_both_runs():
 
 
 def test_compare_pairs_units_by_run_and_flags_only_significant_direction():
-    from memdrift.measures import compare
     units = {f"q{i}": 0.5 for i in range(30)}
     base = {("run2", "answer", "strict"): dict(units), ("run2", "answer", "nugget_recall"): dict(units),
             ("run1", "answer", "strict"): {"q0": 0.0}}  # run1 absent from the challenger: not paired
@@ -79,7 +79,6 @@ def test_compare_pairs_units_by_run_and_flags_only_significant_direction():
 
 
 def test_compare_reads_lower_as_better_for_error_rates():
-    from memdrift.measures import compare
     units = {f"d{i}": 0.3 for i in range(30)}
     r = compare({("run1", "facts", "hallucination"): units}, {("run1", "facts", "hallucination"): {k: 0.0 for k in units}})
     assert r["facts.hallucination"]["verdict"] == "better"
@@ -123,8 +122,28 @@ def test_recall_ir_measures_distinguish_untruncated_mrr_and_empty_qrels():
 
 
 def test_compare_treats_recall_documents_returned_as_count():
-    from memdrift.measures import compare
     units = {f"q{i}": 10.0 for i in range(20)}
     r = compare({("run2", "recall", "documents_returned"): units},
                 {("run2", "recall", "documents_returned"): {k: 12.0 for k in units}})
     assert r["recall.documents_returned"]["verdict"] == "count"
+
+
+def test_compare_keeps_secondary_and_recall_obs_out_of_holm_and_checks_margins():
+    units = {f"q{i}": 0.80 for i in range(30)}
+    base = {
+        ("run2", "recall", "ndcg_at_10"): dict(units),
+        ("run2", "recall", "recall_at_10"): dict(units),
+        ("run2", "recall", "mrr"): dict(units),
+        ("run2", "recall_obs", "ndcg_at_10"): dict(units),
+    }
+    chal = {
+        ("run2", "recall", "ndcg_at_10"): {k: 0.79 for k in units},   # -0.01: within 0.03 margin
+        ("run2", "recall", "recall_at_10"): {k: 0.70 for k in units}, # -0.10: fails 0.05 margin
+        ("run2", "recall", "mrr"): {k: 0.50 for k in units},          # secondary: outside Holm
+        ("run2", "recall_obs", "ndcg_at_10"): {k: 0.50 for k in units},  # diagnostic: outside Holm
+    }
+    r = compare(base, chal)
+    assert r["recall.ndcg_at_10"]["margin"] == 0.03 and r["recall.ndcg_at_10"]["within_margin"] is True
+    assert r["recall.recall_at_10"]["margin"] == 0.05 and r["recall.recall_at_10"]["within_margin"] is False
+    assert r["recall.mrr"]["p_holm"] is None and r["recall.mrr"]["verdict"] == "secondary"
+    assert r["recall_obs.ndcg_at_10"]["p_holm"] is None and r["recall_obs.ndcg_at_10"]["verdict"] == "diagnostic"

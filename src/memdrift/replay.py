@@ -194,20 +194,25 @@ class Replay:
         (self.out / partial).unlink(missing_ok=True)
 
     def recall(self, bank: str, questions: list[dict], name: str, *, budget: str = "mid",
-               max_tokens: int = 16000) -> None:
+               max_tokens: int = 16000, config_hash: str = "") -> None:
         """Isolated zero-LLM Recall stage (ADR 0002): queries every answerable question with
         supporting_documents (skipping unanswerables), recording facts-only and observation-expanded
-        document rankings. Resumable via `.partial`."""
+        document rankings. Resumes from `.partial` only when budget, max_tokens and config_hash match."""
         scorable = [q for q in questions if q.get("supporting_documents")]
         skipped = len(questions) - len(scorable)
         out_path = self.out / name
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"bank": bank, "budget": budget, "max_tokens": max_tokens, "config_hash": config_hash}
         kept, partial = {}, name + ".partial"
         for f in (name, partial):
             if self._done(f):
-                kept.update({r["id"]: r for r in json.loads((self.out / f).read_text())["results"] if not r.get("error")})
+                prev = json.loads((self.out / f).read_text())
+                if all(prev.get(k) == v for k, v in meta.items()):
+                    kept.update({r["id"]: r for r in prev["results"] if not r.get("error")})
         if self._done(name) and all(q["id"] in kept for q in scorable):
-            return
+            prev = json.loads((self.out / name).read_text())
+            if all(prev.get(k) == v for k, v in meta.items()):
+                return
         rows = []
         for n, q in enumerate(scorable, 1):
             if q["id"] in kept:
@@ -229,13 +234,13 @@ class Replay:
                 "id": q["id"], "kind": q.get("kind"), "type": q.get("type"), "question": q["question"],
                 "supporting_documents": list(q.get("supporting_documents") or []),
                 "started": s0, "ended": now(), "seconds": round(time.monotonic() - t0, 3),
-                "documents": docs_facts, "documents_with_observations": docs_obs, "error": err,
+                "documents": docs_facts, "documents_with_observations": docs_obs,
+                "source_facts_truncated": bool(obs_resp.get("source_facts_truncated", False)),
+                "error": err,
             })
             self.log(f"[{n}/{len(scorable)}] {q['id']} {rows[-1]['seconds']:6.3f}s docs={len(docs_facts)} {err or ''}")
-            self._save(partial, {"bank": bank, "budget": budget, "max_tokens": max_tokens,
-                                 "skipped_unanswerable": skipped, "results": rows})
-        self._save(name, {"bank": bank, "budget": budget, "max_tokens": max_tokens,
-                          "skipped_unanswerable": skipped, "results": rows})
+            self._save(partial, {**meta, "skipped_unanswerable": skipped, "results": rows})
+        self._save(name, {**meta, "skipped_unanswerable": skipped, "results": rows})
         (self.out / partial).unlink(missing_ok=True)
 
 

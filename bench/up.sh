@@ -28,7 +28,12 @@ esac
 ENVS=()
 for r in $ROLES; do ENVS+=(-e "HINDSIGHT_API_${r}_LLM_MODEL=$MODEL"); done
 [ "$ROLE" = ALL ] && ENVS+=(-e "HINDSIGHT_API_LLM_MODEL=$MODEL")
-[ "$ROLE" = RECALL ] && ENVS+=(-e "HINDSIGHT_API_LLM_PROVIDER=none" -e "HINDSIGHT_API_LLM_MODEL=none")
+if [ "$ROLE" = RECALL ]; then
+  ENVS+=(-e "HINDSIGHT_API_LLM_PROVIDER=none" -e "HINDSIGHT_API_LLM_MODEL=none")
+  for r in RETAIN CONSOLIDATION REFLECT MENTAL_MODEL_REFRESH; do
+    ENVS+=(-e "HINDSIGHT_API_${r}_LLM_PROVIDER=none" -e "HINDSIGHT_API_${r}_LLM_MODEL=none")
+  done
+fi
 CMD="exec /app/start-all.sh"
 [ -d "$D/codex-auth" ] && CODEX_AUTH=${CODEX_AUTH:-$D/codex-auth}
 docker rm -f hindsight-bench >/dev/null 2>&1 || true

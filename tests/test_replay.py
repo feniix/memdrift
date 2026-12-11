@@ -77,6 +77,7 @@ class FakeBench:
                     {"id": "f1", "type": "world", "document_id": "d1"},
                 ],
                 "source_facts": {"sf1": {"document_id": "d2"}},
+                "source_facts_truncated": True,
             }
         return {"results": [{"id": "f1", "type": "world", "document_id": "d1"}]}
 
@@ -195,6 +196,7 @@ def test_recall_skips_unanswerables_records_facts_and_observations_and_resumes(t
     assert [row["id"] for row in saved["results"]] == ["q1", "q2"]
     assert saved["results"][0]["documents"] == ["d1"]
     assert saved["results"][0]["documents_with_observations"] == ["d2", "d1"]
+    assert saved["results"][0]["source_facts_truncated"] is True
     assert saved["results"][1]["error"] == "503 unavailable"
 
     bench.fail, bench.calls = set(), []
@@ -202,3 +204,29 @@ def test_recall_skips_unanswerables_records_facts_and_observations_and_resumes(t
     assert [c[1] for c in bench.calls] == ["Q2?", "Q2?"]
     resumed = json.loads((tmp_path / "out" / "recall/recall-b.json").read_text())
     assert all(row["error"] is None for row in resumed["results"])
+
+    # Changing config_hash or budget must invalidate the cached results and re-query everything.
+    bench.calls = []
+    r.recall("b", qs, "recall/recall-b.json", budget="mid", max_tokens=16000, config_hash="newhash")
+    assert [c[1] for c in bench.calls] == ["Q1?", "Q1?", "Q2?", "Q2?"]
+
+
+def test_unmigrated_nugget_recall_guard_and_dry_run_migration(tmp_path):
+    import pytest
+    from memdrift.build import _check_unmigrated_nugget_recall, step_migrate_nugget_recall
+
+    legacy = tmp_path / "score-v1" / "stage-labels-v2" / "labels" / "claude" / "run1" / "recall"
+    legacy.mkdir(parents=True)
+    (legacy / "doc1.json").write_text("{}")
+
+    with pytest.raises(SystemExit, match="migrate-nugget-recall"):
+        _check_unmigrated_nugget_recall(tmp_path / "score-v1" / "stage-labels-v2" / "labels")
+
+    class FakeCtx:
+        root = tmp_path / "corpus-v1"
+
+    step_migrate_nugget_recall(FakeCtx(), apply=False)
+    assert legacy.exists()  # dry-run does not mutate
+    step_migrate_nugget_recall(FakeCtx(), apply=True)
+    assert not legacy.exists() and (legacy.parent / "nugget_recall" / "doc1.json").exists()
+    _check_unmigrated_nugget_recall(tmp_path / "score-v1" / "stage-labels-v2" / "labels")

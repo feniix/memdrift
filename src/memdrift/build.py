@@ -43,9 +43,12 @@ Noise floor (phase 5, Claude on the subscription, no Gemini):
 Challengers (challenge.sh runs these in order):
   replay --challenger NAME --run runN     full replay under the challenger's configuration
   reflect-only --challenger NAME --base runN   isolated reflect on baseline runN's banks
-  recall-only [--challenger NAME] --base runN  isolated zero-LLM recall on baseline runN's consolidated snapshots
+  recall-only [--challenger NAME] --base runN [--recall-budget mid] [--recall-max-tokens 16000] [--recall-config-hash HASH]
+                                          isolated zero-LLM recall on baseline runN's consolidated snapshots
   score --challenger NAME                 Claude labels the challenger's outputs
   compare --challenger NAME               paired comparison with the baseline -> ../challengers/NAME/score/<rubric>/compare.{json,md}
+Maintenance:
+  migrate-nugget-recall [--apply]         rename legacy labels/*/run*/recall/ -> nugget_recall/ (dry-run unless --apply)
 
 Everything is written under --root (default $MEMDRIFT_HOME/score/corpus-v1; MEMDRIFT_HOME defaults to ~/.local/state/memdrift),
 outside the repository, because it is bank content.
@@ -881,9 +884,49 @@ def _items(stage: str, key: str, labs) -> dict[str, list[dict]]:
             "page_part": [{"id": f"{key}|{p.get('part')}", "coverage": p.get("coverage")} for p in labs.get("parts", [])]}
 
 
+def _check_unmigrated_nugget_recall(lab_root: Path) -> None:
+    """Refuse to run when legacy `run*/recall/` nugget-recall label dirs exist next to a missing
+    `nugget_recall/`, so old labels are never silently skipped or re-billed to Claude."""
+    if not lab_root.is_dir():
+        return
+    legacy = [
+        p for p in sorted(lab_root.glob("**/run*/recall"))
+        if p.is_dir() and not (p.parent / "nugget_recall").exists()
+    ]
+    if legacy:
+        shown = ", ".join(str(p) for p in legacy[:4])
+        raise SystemExit(
+            f"found {len(legacy)} unmigrated legacy nugget-recall dir(s) ({shown}); "
+            "run `uv run python -m memdrift.build migrate-nugget-recall` to inspect and `--apply` to rename."
+        )
+
+
+def step_migrate_nugget_recall(ctx: Ctx, apply: bool = False) -> None:
+    """Rename legacy `labels/*/run*/recall/` directories to `nugget_recall/` across score-v1,
+    pilot-v1 and challengers. Dry-run by default; pass `--apply` after maintainer approval."""
+    score_root = ctx.root.parent
+    found = [
+        p for p in sorted(score_root.glob("**/labels/*/run*/recall"))
+        if p.is_dir() and not (p.parent / "nugget_recall").exists()
+    ]
+    if not found:
+        print("no legacy labels/*/run*/recall/ directories to migrate")
+        return
+    for p in found:
+        dst = p.parent / "nugget_recall"
+        if apply:
+            p.rename(dst)
+            print(f"renamed {p} -> {dst}")
+        else:
+            print(f"[dry-run] would rename {p} -> {dst}")
+    if not apply:
+        print(f"{len(found)} directory(ies) found; re-run with `--apply` to rename.")
+
+
 def step_pilot(ctx: Ctx) -> None:
     jobs = pilot_jobs(ctx)
     out = ctx.root.parent / "pilot-v1" / labels.RUBRIC_VERSION
+    _check_unmigrated_nugget_recall(out / "labels")
     judges = {"gemini": ctx.gemini(level="medium", expected=0.25), "claude": ctx.claude()}
 
     def one(arg):
@@ -1060,6 +1103,7 @@ def step_score(ctx: Ctx, name: str | None = None) -> None:
     NAME) with the frozen rubric. Subscription calls only, no Gemini. Resumable."""
     assert labels.rubric_hash() == labels.FROZEN_RUBRIC
     base, sdir, runs = _source(ctx, name)
+    _check_unmigrated_nugget_recall(sdir / "labels")
     jobs = pilot_jobs(ctx, full=True, fact_batch=SCORE_FACT_BATCH, obs_batch=SCORE_OBS_BATCH, base=base, runs=runs)
     out = sdir / "labels" / "claude"
     judge = ctx.claude()
@@ -1087,6 +1131,7 @@ def step_score(ctx: Ctx, name: str | None = None) -> None:
 def unit_measures(ctx: Ctx, name: str | None = None) -> dict:
     """{(run, stage, measure): {unit: value}} from a configuration's labels."""
     base, sdir, runs = _source(ctx, name)
+    _check_unmigrated_nugget_recall(sdir / "labels")
     I = _pilot_inputs(ctx, full=True, base=base)
     lab = sdir / "labels" / "claude"
     safe_doc = {safe(i): (b, i) for (b, i) in I["docs"]}
@@ -1152,19 +1197,33 @@ def step_compare(ctx: Ctx, name: str) -> None:
     """Challenger NAME vs the baseline, paired per unit and per run (the challenger's run1 was built
     on, or replayed like, baseline run1). Holm-corrected; the noise floor is shown beside each."""
     chal, base = unit_measures(ctx, name), unit_measures(ctx)
+    chal_recall = {r for (r, s, _) in chal if s == "recall"}
+    base_recall = {r for (r, s, _) in base if s == "recall"}
+    missing_recall = sorted(chal_recall - base_recall)
+    if missing_recall:
+        b = missing_recall[0]
+        raise SystemExit(
+            f"baseline has no recall results for {missing_recall}; run baseline recall first:\n"
+            f"  ROLE=RECALL WORKER=false VOL=hindsight-v1-{b}-recall-db ./bench/up.sh none && "
+            f"uv run python -u -m memdrift.build recall-only --base {b}"
+        )
     noise = load(_score_dir(ctx) / "noise.json") if (_score_dir(ctx) / "noise.json").exists() else {}
     rows = measures.compare(base, chal)
     out = _source(ctx, name)[1]
     save(out / "compare.json", rows)
     lines = [f"# {name} vs baseline (gpt-6.1-sol), rubric {labels.rubric_hash()}, Claude labels", "",
-             "Paired per unit over the challenger's runs. diff = challenger - baseline. Holm-corrected p.",
+             "Paired per unit over the challenger's runs. diff = challenger - baseline. Holm-corrected p over primary measures.",
              "Lower is better for: " + ", ".join(sorted(measures.LOWER_IS_BETTER)) + ".", "",
              "| measure | n | baseline | challenger | diff | p (Holm) | noise-floor detectable | verdict |",
              "|---|---|---|---|---|---|---|---|"]
     for k, r in rows.items():
         de = noise.get(k, {}).get("detectable_effect")
-        lines.append(f"| {k} | {r['n']} | {r['mean_run1']:.3f} | {r['mean_run2']:.3f} | {r['mean_diff']:+.3f} | {r['p_holm']:.3f} | "
-                     f"{'' if de is None else f'{de:.3f}'} | {r['verdict']} |")
+        p_str = f"raw {r['p']:.3f}" if r.get("p_holm") is None else f"{r['p_holm']:.3f}"
+        verdict = r["verdict"]
+        if "margin" in r:
+            verdict = f"{verdict} ({'ok' if r['within_margin'] else 'FAIL'} <= {r['margin']:.2f})"
+        lines.append(f"| {k} | {r['n']} | {r['mean_run1']:.3f} | {r['mean_run2']:.3f} | {r['mean_diff']:+.3f} | {p_str} | "
+                     f"{'' if de is None else f'{de:.3f}'} | {verdict} |")
     write_atomic(out / "compare.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
 
@@ -1187,28 +1246,36 @@ def step_reflect_only(ctx: Ctx, name: str, base: str) -> None:
     print(f"reflect-only {name} on {base} done")
 
 
-def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mid", max_tokens: int = 16000) -> None:
+def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mid", max_tokens: int = 16000,
+                     config_hash: str = "baseline") -> None:
     """Isolated zero-LLM Recall stage (ADR 0002): imports each bank's archived consolidated snapshot
-    from baseline `base` into a fresh bench bank (re-embedding with the bench's configured embedder
-    under HINDSIGHT_API_LLM_PROVIDER=none), then queries all scorable answerable questions."""
+    from baseline `base` into a config-scoped bench bank (re-embedding with the bench's configured
+    embedder under HINDSIGHT_API_LLM_PROVIDER=none), verifies import document counts, then queries
+    all scorable answerable questions."""
     live = load(ctx.root / "live.json")
+    docs = documents(ctx)
     qs = load(ctx.root / "questions/confirmed.json")
-    snap_dir = ctx.root.parent / "baseline-v1" / base / "snapshots"
+    snap_dir = _source(ctx, None)[0] / base / "snapshots"
     out = _source(ctx, name or None)[0] / base
     bench = replay.Bench()
     r = replay.Replay(bench, out)
     for b in sorted(live):
         sb = replay.short(b)
-        target = f"v1-{base}-recall::{sb}"
-        if not bench.documents(target):
+        expected_docs = sum(1 for d in docs if d["bank"] == b)
+        target = f"v1-{base}-recall-{config_hash}::{sb}"
+        have = len(bench.documents(target))
+        if have < expected_docs:
             snap = snap_dir / f"{sb}-consolidated.zip"
             if not snap.exists():
                 raise SystemExit(f"missing consolidated snapshot {snap}")
-            print(f"== import {snap.name} -> {target}", flush=True)
+            print(f"== import {snap.name} -> {target} (have {have}/{expected_docs} docs)", flush=True)
             bench.import_bank(snap, target)
-        print(f"== recall {b} -> {target} (budget={budget}, max_tokens={max_tokens})", flush=True)
+            got = len(bench.documents(target))
+            if got < expected_docs:
+                raise SystemExit(f"incomplete import into {target}: got {got}/{expected_docs} docs")
+        print(f"== recall {b} -> {target} (budget={budget}, max_tokens={max_tokens}, hash={config_hash})", flush=True)
         r.recall(target, [dict(q) for q in qs if q["bank"] == b], f"recall/recall-{sb}.json",
-                 budget=budget, max_tokens=max_tokens)
+                 budget=budget, max_tokens=max_tokens, config_hash=config_hash)
     print(f"recall-only {name or 'baseline'} on {base} done -> {out / 'recall'}")
 
 # --------------------------------------------------------------------------------------- main
@@ -1227,7 +1294,9 @@ def main(argv=None) -> None:
     ap.add_argument("--base", default="run2", help="reflect-only / recall-only: baseline run whose banks/snapshots are used")
     ap.add_argument("--recall-budget", default="mid", help="recall-only: recall budget (default mid)")
     ap.add_argument("--recall-max-tokens", type=int, default=16000, help="recall-only: recall max_tokens (default 16000)")
-    ap.add_argument("--challenger", default="", help="replay / reflect-only / score / compare: challenger name "
+    ap.add_argument("--recall-config-hash", default="baseline", help="recall-only: hash of bench/recall settings for bank isolation")
+    ap.add_argument("--apply", action="store_true", help="migrate-nugget-recall: actually rename directories (default dry-run)")
+    ap.add_argument("--challenger", default="", help="replay / reflect-only / recall-only / score / compare: challenger name "
                                                      "(outputs under ../challengers/NAME)")
     ap.add_argument("--banks", default="", help="replay only: comma-separated bank short names (default all)")
     a = ap.parse_args(argv)
@@ -1278,7 +1347,10 @@ def main(argv=None) -> None:
     elif s == "reflect-only":
         step_reflect_only(ctx, a.challenger, a.base)
     elif s == "recall-only":
-        step_recall_only(ctx, a.challenger or None, a.base, budget=a.recall_budget, max_tokens=a.recall_max_tokens)
+        step_recall_only(ctx, a.challenger or None, a.base, budget=a.recall_budget, max_tokens=a.recall_max_tokens,
+                         config_hash=a.recall_config_hash)
+    elif s == "migrate-nugget-recall":
+        step_migrate_nugget_recall(ctx, apply=a.apply)
     elif s == "score":
         step_score(ctx, a.challenger or None)
     elif s == "compare":
