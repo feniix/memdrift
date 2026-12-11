@@ -7,12 +7,14 @@ A Screen is a fixed, stratified subset of a corpus version pinned to its input h
 - `replay_questions`: questions whose `supporting_documents` are all inside `documents` (`MODE=all`).
 
 A Screen can ONLY reject a configuration (stop early before paying for a full-corpus evaluation),
-never recommend one on its own. Rejection requires at least one of:
+never recommend one on its own. Knowledge-page primaries are excluded from screen-v1 early stopping.
+Rejection requires at least one of:
 1. Failed-answer gate: `> 0` failed or empty answers after retry (unless `ALLOW_FAILED=1`).
-2. Deterministic Recall gate: failed recall queries (unless `ALLOW_FAILED=1`) or Recall primary
-   measures (`recall.ndcg_at_10`, `recall.recall_at_10`) falling outside their non-inferiority margins.
+2. Deterministic Recall gate: `> 0` failed recall queries (unless `ALLOW_FAILED=1`), plus zero-LLM
+   isolation and import-completeness checks enforced before querying.
 3. Holm-corrected one-sided paired permutation test (`p_holm < alpha`, using `stats.paired_permutation`
-   with exact enumeration up to `n = 20`) across the screened primary measures.
+   with exact enumeration up to `n = 20`) across all screened primary measures (including Recall
+   primaries). Clustered `stats.non_inferior` lower bounds are reported for information only.
 """
 
 from __future__ import annotations
@@ -124,8 +126,8 @@ def select_documents(docs: list[dict], histories: list[dict], target: int = 30, 
         chains_by_bank[node[0]].append(sorted(comp))
 
     for bank in sorted(chains_by_bank):
+        # Shuffle without sorting shortest-first so longer multi-doc change histories are also represented.
         rng.shuffle(chains_by_bank[bank])
-        chains_by_bank[bank].sort(key=len)
 
     chosen: set[tuple[str, str]] = set()
     banks = sorted(chains_by_bank)
@@ -198,12 +200,15 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, failed_r
         reasons.append(f"recall_gate: {failed_recall} failed recall query(ies) (set ALLOW_FAILED=1 to override)")
 
     rows: dict[str, dict] = {}
+    dropped_measures: dict[str, int] = {}
     for key in sorted(PRIMARY_MARGINS):
         stage, measure = key.split(".", 1)
         b_vals, c_vals, unit_clusters = [], [], []
+        seen_in_chal = False
         for (run, s2, m2), vals in chal.items():
             if (s2, m2) != (stage, measure):
                 continue
+            seen_in_chal = True
             bv = base.get((run, stage, measure), {})
             for u, v in vals.items():
                 if v is not None and bv.get(u) is not None:
@@ -212,6 +217,8 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, failed_r
                     if clusters and u in clusters:
                         unit_clusters.append(clusters[u])
         if len(b_vals) < 2:
+            if seen_in_chal:
+                dropped_measures[key] = len(b_vals)
             continue
         lower_better = key in measures.LOWER_IS_BETTER
         raw_diffs = [c - b for b, c in zip(b_vals, c_vals)]
@@ -228,16 +235,12 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, failed_r
             "lower_is_better": lower_better,
             "p_one_sided": p_raw,
         }
-        # Deterministic Recall gate (ADR 0003): recall primaries falling outside their non-inferiority margin.
+        # Report clustered non-inferiority lower bound for information only; rejection is via Holm below.
         if key in RECALL_PRIMARIES:
             cl = unit_clusters if len(unit_clusters) == len(oriented) else None
             ni = stats.non_inferior(oriented, margin, clusters=cl, conf=1 - alpha)
             row["lower"] = ni.lower
             row["within_margin"] = ni.passed
-            if not ni.passed:
-                reasons.append(
-                    f"recall_gate: {key} outside margin {margin:.2f} (diff={row['mean_diff']:+.3f}, lo={ni.lower:+.3f}, k={ni.n_clusters})"
-                )
         rows[key] = row
 
     if not rows and not reasons:
@@ -259,9 +262,11 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, failed_r
         "version": SCREEN_VERSION,
         "decision": decision,
         "can_recommend": False,
-        "note": "A Screen can only reject a configuration, never recommend one on its own.",
+        "note": "A Screen can only reject a configuration, never recommend one on its own. "
+                "Knowledge-page primaries are excluded from screen-v1; permutation tests treat paired units as independent.",
         "failed_answers": failed_answers,
         "failed_recall": failed_recall,
+        "dropped_measures": dropped_measures,
         "reasons": reasons,
         "measures": rows,
     }

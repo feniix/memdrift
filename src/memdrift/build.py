@@ -48,7 +48,8 @@ Challengers (challenge.sh runs these in order):
   score --challenger NAME [--screen]      Claude labels the challenger's outputs
   compare --challenger NAME               paired comparison with the baseline -> ../challengers/NAME/score/<rubric>/compare.{json,md}
   screen-select                           build/freeze corpus-v1/screen-v1.json (~30 docs in complete chains, ~60 stratified Qs)
-  screen-check --challenger NAME          evaluate screen-v1 early-stop gates (exits 3 on reject, 0 on proceed_to_full)
+  screen-estimate --mode reflect|all [--challenger NAME] [--cap USD]  estimate screen-v1 cost and enforce cap
+  screen-check --challenger NAME          evaluate screen-v1 early-stop gates (exits 3 on reject, 0 on proceed_to_full_corpus)
 Maintenance:
   migrate-nugget-recall [--apply]         rename legacy labels/*/run*/recall/ -> nugget_recall/ (dry-run unless --apply)
 
@@ -722,29 +723,81 @@ def step_freeze_live(ctx: Ctx) -> None:
 
 
 def _load_screen(ctx: Ctx) -> dict:
+    """Read-only loader for `corpus-v1/screen-v1.json`. Never creates or overwrites frozen corpus
+    files implicitly; verifies input_hashes, seed and targets match."""
     docs = documents(ctx)
     hist = load(ctx.root / "changes/confirmed.json")
     qs = load(ctx.root / "questions/confirmed.json")
     expected_hashes = screen.input_hashes(docs, hist, qs)
     path = ctx.root / f"{screen.SCREEN_VERSION}.json"
-    if path.exists():
-        saved = load(path)
-        if saved.get("input_hashes") != expected_hashes:
-            raise SystemExit(
-                f"{path} input hashes do not match current corpus inputs; "
-                "remove it and re-run `screen-select` only if intentionally rebuilding the screen."
-            )
-        return saved
-    s = screen.build_screen(docs, hist, qs)
-    save(path, s)
-    return s
+    if not path.exists():
+        raise SystemExit(
+            f"missing {path}; run `uv run python -m memdrift.build screen-select` after maintainer approval "
+            "to create the frozen screen-v1 definition."
+        )
+    saved = load(path)
+    if saved.get("input_hashes") != expected_hashes:
+        raise SystemExit(
+            f"{path} input hashes do not match current corpus inputs; "
+            "remove it and re-run `screen-select` only if intentionally rebuilding the screen."
+        )
+    if saved.get("version") != screen.SCREEN_VERSION or "seed" not in saved or not isinstance(saved.get("targets"), dict):
+        raise SystemExit(f"{path} is missing version, seed, or targets metadata.")
+    return saved
 
 
 def step_screen_select(ctx: Ctx) -> None:
-    s = _load_screen(ctx)
+    """Explicitly build and freeze `corpus-v1/screen-v1.json` (run after maintainer approval)."""
+    path = ctx.root / f"{screen.SCREEN_VERSION}.json"
+    if path.exists():
+        s = _load_screen(ctx)
+    else:
+        s = screen.build_screen(documents(ctx), load(ctx.root / "changes/confirmed.json"),
+                                load(ctx.root / "questions/confirmed.json"))
+        save(path, s)
     c = s["counts"]
     print(f"{s['version']}: {c['documents']} docs, {c['questions']} reflect Qs, "
-          f"{c['recall_questions']} recall Qs, {c['replay_questions']} replay Qs -> {ctx.root / (s['version'] + '.json')}")
+          f"{c['recall_questions']} recall Qs, {c['replay_questions']} replay Qs -> {path}")
+
+
+def estimate_screen_usd(ctx: Ctx, mode: str, *, challenger: str = "", model: str = "") -> dict:
+    """Rough token & USD estimate for a metered `screen-v1` run (DESIGN §11 / ADR 0003)."""
+    sc = _load_screen(ctx)
+    docs = documents(ctx)
+    sdocs = {tuple(x) for x in sc["documents"]}
+    prices = budget.load_prices(MEMDRIFT_HOME)
+    conf_prices, conf_model = (None, None)
+    if challenger:
+        conf_prices, conf_model = _load_conf_prices(_source(ctx, challenger)[0] / "challenger.conf")
+    eff_model = model or conf_model or os.environ.get("BASELINE_MODEL", "gpt-6.1-sol")
+    if mode == "reflect":
+        n_q = len(sc["questions"])
+        # ~3 reflect LLM calls/question, ~8k input + ~1k output tokens per call
+        in_tok, out_tok, calls = n_q * 3 * 8_000, n_q * 3 * 1_000, n_q * 3
+    else:
+        chars = sum(len(d["text"]) for d in docs if (d["bank"], d["id"]) in sdocs)
+        # Retain + consolidation (~2.5x doc tokens input, ~15% output) + replay_questions reflect
+        n_q = len(sc["replay_questions"])
+        in_tok = int(chars / 4 * 2.5) + n_q * 3 * 8_000
+        out_tok = int(chars / 4 * 0.15) + n_q * 3 * 1_000
+        calls = len(sdocs) * 10 + n_q * 3
+    cost = budget.trace_cost_usd(
+        [{"model": eff_model, "scope": mode, "input_tokens": in_tok, "cached_tokens": 0, "output_tokens": out_tok}],
+        prices=prices, override=conf_prices, override_model=conf_model or eff_model,
+    )
+    return {"mode": mode, "model": eff_model, "calls": calls, "input_tokens": in_tok,
+            "output_tokens": out_tok, "usd": cost["usd"], "price_status": cost["price_status"]}
+
+
+def step_screen_estimate(ctx: Ctx, mode: str, *, challenger: str = "", cap: float | None = None) -> None:
+    est = estimate_screen_usd(ctx, mode, challenger=challenger)
+    usd_str = est["price_status"] if est["usd"] is None else f"${est['usd']:.2f}"
+    print(f"screen-v1 ({mode}, {est['model']}): ~{est['calls']} calls, ~{est['input_tokens']:,} in / "
+          f"~{est['output_tokens']:,} out tokens, est {usd_str}")
+    if cap is None:
+        raise SystemExit("screen-estimate: a maintainer-approved --cap USD (or SCREEN_PAID_CAP) is required for paid screen runs.")
+    if est["usd"] is not None and est["usd"] > cap:
+        raise SystemExit(f"screen-estimate: estimated ${est['usd']:.2f} exceeds approved cap ${cap:.2f}")
 
 
 def step_replay(ctx: Ctx, run: str, only: list[str], out: Path | None = None, *, screen_mode: bool = False) -> None:
@@ -1592,7 +1645,7 @@ def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mi
                         expected_docs, expected_obs, [dict(q) for q in qs if q["bank"] == b], cfg)
     failed = sum(1 for f in (out / "recall").glob("recall-*.json")
                  for row in load(f).get("results", []) if row.get("error"))
-    if failed and os.environ.get("ALLOW_FAILED") != "1":
+    if failed and not screen_mode and os.environ.get("ALLOW_FAILED") != "1":
         raise SystemExit(
             f"recall-only {name or 'baseline'} had {failed} failed query(ies); rerun to retry or set ALLOW_FAILED=1 to score failures as misses"
         )
@@ -1621,6 +1674,7 @@ def main(argv=None) -> None:
                     help="explicit opt-in to read/write baseline-v1/screen-v1/ when --screen is used without --challenger")
     ap.add_argument("--challenger", default="", help="replay / reflect-only / recall-only / score / compare / screen-check: challenger name "
                                                      "(outputs under ../challengers/NAME)")
+    ap.add_argument("--mode", default="reflect", help="screen-estimate: reflect or all")
     ap.add_argument("--banks", default="", help="replay only: comma-separated bank short names (default all)")
     a = ap.parse_args(argv)
     a.root.mkdir(parents=True, exist_ok=True)
@@ -1665,6 +1719,8 @@ def main(argv=None) -> None:
     elif s == "freeze-live":
         step_freeze_live(ctx)
     elif s == "replay":
+        if a.screen and not a.challenger and a.allow_baseline_screen:
+            step_screen_estimate(ctx, "all", cap=a.cap)
         out = _source(ctx, a.challenger or None, screen_mode=a.screen, allow_baseline_screen=a.allow_baseline_screen)[0] if (a.challenger or a.screen) else None
         step_replay(ctx, a.run, [x for x in a.banks.split(",") if x], out, screen_mode=a.screen)
     elif s == "reflect-only":
@@ -1677,6 +1733,8 @@ def main(argv=None) -> None:
                          allow_baseline_screen=a.allow_baseline_screen)
     elif s == "screen-select":
         step_screen_select(ctx)
+    elif s == "screen-estimate":
+        step_screen_estimate(ctx, a.mode, challenger=a.challenger, cap=a.cap)
     elif s == "screen-check":
         step_screen_check(ctx, a.challenger)
     elif s == "migrate-nugget-recall":

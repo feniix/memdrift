@@ -3,7 +3,7 @@
 import json
 import pytest
 
-from memdrift.build import _load_screen, _source
+from memdrift.build import _load_screen, _source, step_screen_select
 from memdrift.screen import SCREEN_VERSION, build_screen, evaluate_screen, select_documents, select_questions
 
 
@@ -68,11 +68,30 @@ def test_evaluate_screen_refuses_empty_data_and_enforces_failed_answer_and_recal
     ok = evaluate_screen(base, chal, failed_answers=1, allow_failed=True)
     assert ok["decision"] == "proceed_to_full_corpus" and ok["can_recommend"] is False
 
-    # Deterministic Recall gate: recall_at_10 drops 10 pts (> 5 pt margin) -> reject!
+    # Deterministic Recall gate: failed recall query rejects even with identical scores.
     rbase = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.90 for i in range(30)}}
-    rchal = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.80 for i in range(30)}}
-    rrej = evaluate_screen(rbase, rchal)
+    rchal = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.90 for i in range(30)}}
+    rrej = evaluate_screen(rbase, rchal, failed_recall=1, allow_failed=False)
     assert rrej["decision"] == "reject" and any("recall_gate" in r for r in rrej["reasons"])
+
+    # Recall primary clearly worse than 5-pt margin (-0.10 across 30 queries) -> rejected via Holm!
+    rbad = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.80 for i in range(30)}}
+    rhol = evaluate_screen(rbase, rbad)
+    assert rhol["decision"] == "reject" and rhol["measures"]["recall.recall_at_10"]["rejected"] is True
+
+
+def test_null_effect_challenger_with_noisy_recall_diffs_is_not_rejected():
+    # Null-effect challenger (exact 0 overall mean diff, wide cluster spread across 5 banks):
+    # non_inferior lower bound is < -0.05 (within_margin is False), yet Holm one-sided test must NOT reject!
+    n = 60
+    bank_offsets = [-0.20, -0.10, 0.0, 0.10, 0.20]
+    base = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.70 for i in range(n)}}
+    chal = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.70 + bank_offsets[i % 5] for i in range(n)}}
+    clusters = {f"q{i}": f"bank-{i % 5}" for i in range(n)}
+    res = evaluate_screen(base, chal, clusters=clusters)
+    assert res["decision"] == "proceed_to_full_corpus"
+    assert res["measures"]["recall.recall_at_10"]["rejected"] is False
+    assert res["measures"]["recall.recall_at_10"]["within_margin"] is False  # informational only!
 
 
 def test_constant_diffs_at_n2_do_not_reject_via_exact_sign_flip():
@@ -127,6 +146,12 @@ def test_screen_without_challenger_is_refused_and_input_hash_mismatch_is_caught(
     (FakeCtx.root / "documents/d1.json").write_text(json.dumps({"bank": "b", "id": "d1", "text": "t"}))
     (FakeCtx.root / "changes/confirmed.json").write_text("[]")
     (FakeCtx.root / "questions/confirmed.json").write_text(json.dumps([{"id": "q1", "bank": "b", "type": "gold", "supporting_documents": ["d1"]}]))
+    # _load_screen is strictly read-only: missing screen-v1.json fails loudly rather than writing corpus-v1.
+    with pytest.raises(SystemExit, match="screen-select"):
+        _load_screen(FakeCtx())
+
+    # Explicit step_screen_select creates screen-v1.json; subsequent _load_screen validates input_hashes.
+    step_screen_select(FakeCtx())
     s = _load_screen(FakeCtx())
     assert s["input_hashes"]
     # Mutating questions invalidates the pinned screen-v1.json!

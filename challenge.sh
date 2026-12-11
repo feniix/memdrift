@@ -50,14 +50,17 @@ else
   [ -n "${PROVIDER:-}" ] || { echo "$CONF: PROVIDER is required for MODE=$MODE"; exit 2; }
   # base.env may point every role at one endpoint (e.g. the Codex proxy), so any other provider must name its own.
   [ "$PROVIDER" = openai-codex ] || [ -n "$BASE_URL" ] || { echo "$CONF: BASE_URL is required for provider $PROVIDER"; exit 2; }
-  if [ "${SCREEN:-0}" = 1 ] && [ "$PROVIDER" != openai-codex ] && [ -z "${SCREEN_PAID_CAP:-}" ]; then
-    echo "$CONF: SCREEN=1 on metered provider ($PROVIDER) is a paid step (~60 Qs for reflect; ~30 docs for all)."
-    echo "Show an estimate and set SCREEN_PAID_CAP=<usd> in the environment after maintainer approval."
-    exit 2
-  fi
 fi
 OUT=$D/score/challengers/$NAME
 mkdir -p "$OUT"; cp "$CONF" "$OUT/challenger.conf"
+if [ "$MODE" != recall ] && [ "${SCREEN:-0}" = 1 ] && [ "$PROVIDER" != openai-codex ]; then
+  if [ -z "${SCREEN_PAID_CAP:-}" ]; then
+    echo "$CONF: SCREEN=1 on metered provider ($PROVIDER) is a paid step."
+    (cd "$HERE" && uv run python -u -m memdrift.build screen-estimate --mode "$MODE" --challenger "$NAME") || true
+    exit 2
+  fi
+  (cd "$HERE" && uv run python -u -m memdrift.build screen-estimate --mode "$MODE" --challenger "$NAME" --cap "$SCREEN_PAID_CAP")
+fi
 case "$MODE" in
   reflect) ROLES="REFLECT"; UPROLE=REFLECT; WORKER=false ;;
   recall) ROLES=""; UPROLE=RECALL; WORKER=false ;;
@@ -157,6 +160,11 @@ PY
 else
   [ ${#RUNS[@]} -gt 0 ] || RUNS=(run1)
   if [ "${SCREEN:-0}" = 1 ]; then
+    if [ ! -d "$D/score/baseline-v1/screen-v1/${RUNS[0]}" ]; then
+      echo "MODE=all SCREEN=1 requires a subset baseline under $D/score/baseline-v1/screen-v1/${RUNS[0]} before running paid replay."
+      echo "Creating it is a paid run; run after maintainer approval with --screen --allow-baseline-screen --cap <usd>."
+      exit 1
+    fi
     start "hindsight-chal-$NAME-screen-v1-db"
     uv run python -u -m memdrift.build replay --challenger "$NAME" --run "${RUNS[0]}" --screen
     serrs=$(python3 - "$OUT/screen-v1" <<'PY'

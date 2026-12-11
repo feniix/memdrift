@@ -91,7 +91,6 @@ def answer_measures(a: dict, unanswerable: bool = False) -> dict:
     declined = a.get("grade") == "not_attempted"
     correct = a.get("grade") == "correct" or (unanswerable and declined)
     return {"relaxed": float(correct), "strict": float(correct and a.get("outdated") != "yes"),
-            "outdated_claims": float(a.get("outdated") == "yes"),
             "not_attempted": None if unanswerable else float(declined),
             "nugget_recall": sum(CREDIT.get(v, 0.0) for v in ns) / len(ns) if ns else None,
             "grounded_precision": _rate(cl, lambda c: c["support"] == "supported")}
@@ -121,11 +120,12 @@ def noise_floor(run1: dict, run2: dict) -> dict:
 
 
 LOWER_IS_BETTER = {"facts.hallucination", "facts.missed_change", "facts.untimed_state", "observations.outdated_claims",
-                   "observations.wrong_merge", "answer.not_attempted", "answer.outdated_claims",
+                   "observations.wrong_merge", "answer.not_attempted",
                    "page.contradicted", "page.outdated_claims"}
 COUNTS = {"facts.facts", "observations.observations", "page.claims",
           "recall.documents_returned", "recall.obs_documents_returned"}  # reported, never judged better or worse
 # Single source of truth for primary non-inferiority margins across all five stages (DESIGN.md §1 + ADR 0002).
+# Note: knowledge-page primaries are excluded from screen-v1 early stopping (pages are only scored on full-corpus runs).
 ALL_PRIMARY_MARGINS: dict[str, float] = {
     "facts.vital_recall": 0.05,
     "facts.precision": 0.02,
@@ -134,7 +134,6 @@ ALL_PRIMARY_MARGINS: dict[str, float] = {
     "page.outdated_claims": 0.02,
     "page.parts_covered": 0.05,
     "answer.strict": 0.05,
-    "answer.outdated_claims": 0.02,
     "answer.nugget_recall": 0.05,
     "recall.ndcg_at_10": 0.03,
     "recall.recall_at_10": 0.05,
