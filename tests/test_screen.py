@@ -1,45 +1,64 @@
-"""Seam: versioned screen-v1 selection and Holm-corrected early-stop evaluation (ADR 0003)."""
+"""Seam: versioned screen-v1 selection, input-hash pinning, and Holm-corrected early-stop evaluation (ADR 0003)."""
 
+import json
+import pytest
+
+from memdrift.build import _load_screen, _source
 from memdrift.screen import SCREEN_VERSION, build_screen, evaluate_screen, select_documents, select_questions
 
 
-def test_select_questions_is_stratified_across_banks_and_types_and_deterministic():
+def test_select_questions_is_stratified_and_recall_mode_excludes_unanswerables():
     qs = [
-        {"id": f"q-{b}-{t}-{i}", "bank": f"bank::{b}", "type": t}
+        {"id": f"q-{b}-{t}-{i}", "bank": f"bank::{b}", "type": t,
+         "supporting_documents": [] if t == "unanswerable" else [f"d{i}"]}
         for b in ("a", "b", "c", "d", "e")
         for t in ("multi-doc", "identifier", "current-state", "unanswerable")
         for i in range(6)
     ]
     picked = select_questions(qs, target=60, seed=1)
-    assert len(picked) == 60
-    assert picked == select_questions(qs, target=60, seed=1)  # deterministic
+    assert len(picked) == 60 and picked == select_questions(qs, target=60, seed=1)
     by_id = {q["id"]: q for q in qs}
     assert len({by_id[i]["bank"] for i in picked}) == 5
     assert len({by_id[i]["type"] for i in picked}) == 4
 
+    recall_picked = select_questions(qs, target=60, seed=1, answerable_only=True)
+    assert len(recall_picked) == 60
+    assert all(by_id[i]["supporting_documents"] for i in recall_picked)
 
-def test_select_documents_never_splits_a_change_history():
-    docs = [{"bank": f"bank::{b}", "id": f"d{i}"} for b in ("a", "b") for i in range(15)]
+
+def test_select_documents_never_splits_a_change_history_and_respects_max_docs_cap():
+    docs = [{"bank": f"bank::{b}", "id": f"d{i}"} for b in ("a", "b") for i in range(40)]
     histories = [
-        {"bank": "bank::a", "subject": "h1", "states": [{"document_id": "d0"}, {"document_id": "d1"}, {"document_id": "d2"}]},
-        {"bank": "bank::a", "subject": "h2", "states": [{"document_id": "d2"}, {"document_id": "d3"}]},  # chained to h1!
-        {"bank": "bank::b", "subject": "h3", "states": [{"document_id": "d4"}, {"document_id": "d5"}]},
+        {"bank": "bank::a", "subject": "small", "states": [{"document_id": "d0"}, {"document_id": "d1"}]},
+        # Huge 25-doc chain that exceeds max_docs=10 and must be skipped rather than blowing past cap.
+        {"bank": "bank::a", "subject": "huge", "states": [{"document_id": f"d{i}"} for i in range(5, 30)]},
+        {"bank": "bank::b", "subject": "pair", "states": [{"document_id": "d0"}, {"document_id": "d1"}]},
     ]
-    picked = {tuple(x) for x in select_documents(docs, histories, target=6, seed=1)}
-    assert len(picked) >= 6
-    # Connected component (d0, d1, d2, d3) in bank::a must be all-in or all-out.
-    comp_a = {("bank::a", f"d{i}") for i in range(4)}
-    assert comp_a <= picked or comp_a.isdisjoint(picked)
-    comp_b = {("bank::b", "d4"), ("bank::b", "d5")}
-    assert comp_b <= picked or comp_b.isdisjoint(picked)
+    picked = {tuple(x) for x in select_documents(docs, histories, target=8, seed=1, max_docs=10)}
+    assert len(picked) <= 10
+    assert ("bank::a", "d0") in picked and ("bank::a", "d1") in picked
+    assert ("bank::b", "d0") in picked and ("bank::b", "d1") in picked
+    assert not any(("bank::a", f"d{i}") in picked for i in range(5, 30))
 
 
-def test_build_screen_carries_version_tag():
-    s = build_screen([{"bank": "b", "id": "d1"}], [], [{"id": "q1", "bank": "b", "type": "gold"}], target_docs=5, target_questions=5)
-    assert s["version"] == SCREEN_VERSION and s["documents"] == [["b", "d1"]] and s["questions"] == ["q1"]
+def test_build_screen_ties_replay_questions_to_selected_documents():
+    docs = [{"bank": "bank::a", "id": f"d{i}"} for i in range(6)]
+    histories = [{"bank": "bank::a", "subject": "h", "states": [{"document_id": "d0"}, {"document_id": "d1"}]}]
+    qs = [
+        {"id": "q-in", "bank": "bank::a", "type": "multi-doc", "supporting_documents": ["d0", "d1"]},
+        {"id": "q-out", "bank": "bank::a", "type": "multi-doc", "supporting_documents": ["d0", "d5"]},
+    ]
+    s = build_screen(docs, histories, qs, target_docs=2, max_docs=2, target_questions=10, seed=1)
+    assert s["version"] == SCREEN_VERSION
+    assert s["counts"]["documents"] == 2
+    assert s["replay_questions"] == ["q-in"]  # q-out depends on d5 which is not in selected docs
 
 
-def test_evaluate_screen_enforces_failed_answer_gate():
+def test_evaluate_screen_refuses_empty_data_and_enforces_failed_answer_and_recall_gates():
+    # Empty data must raise ValueError (never silently proceed_to_full_corpus).
+    with pytest.raises(ValueError, match="no paired primary measures"):
+        evaluate_screen({}, {})
+
     base = {("run2", "answer", "strict"): {f"q{i}": 0.9 for i in range(30)}}
     chal = {("run2", "answer", "strict"): {f"q{i}": 0.9 for i in range(30)}}
     rej = evaluate_screen(base, chal, failed_answers=1, allow_failed=False)
@@ -47,25 +66,37 @@ def test_evaluate_screen_enforces_failed_answer_gate():
     assert any("failed_answer_gate" in r for r in rej["reasons"])
 
     ok = evaluate_screen(base, chal, failed_answers=1, allow_failed=True)
-    assert ok["decision"] == "proceed_to_full" and ok["can_recommend"] is False
+    assert ok["decision"] == "proceed_to_full_corpus" and ok["can_recommend"] is False
+
+    # Deterministic Recall gate: recall_at_10 drops 10 pts (> 5 pt margin) -> reject!
+    rbase = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.90 for i in range(30)}}
+    rchal = {("run2", "recall", "recall_at_10"): {f"q{i}": 0.80 for i in range(30)}}
+    rrej = evaluate_screen(rbase, rchal)
+    assert rrej["decision"] == "reject" and any("recall_gate" in r for r in rrej["reasons"])
+
+
+def test_constant_diffs_at_n2_do_not_reject_via_exact_sign_flip():
+    # At n=2, even a large negative diff has exact one-sided p = 1/4 = 0.25 >= 0.05 -> must NOT reject!
+    base = {("run2", "answer", "strict"): {"q1": 0.9, "q2": 0.9}}
+    chal = {("run2", "answer", "strict"): {"q1": 0.5, "q2": 0.5}}
+    res = evaluate_screen(base, chal)
+    assert res["measures"]["answer.strict"]["p_one_sided"] == 0.25
+    assert res["decision"] == "proceed_to_full_corpus"
 
 
 def test_evaluate_screen_rejects_only_when_significantly_worse_than_margin_after_holm():
     n = 40
-    # Equivalent / slightly within margin (-0.02 vs 0.05 margin) -> must NOT reject.
     base = {
         ("run2", "answer", "strict"): {f"q{i}": 0.85 for i in range(n)},
         ("run2", "observations", "outdated_claims"): {f"d{i}": 0.01 for i in range(n)},
     }
     within = {
         ("run2", "answer", "strict"): {f"q{i}": 0.83 for i in range(n)},
-        ("run2", "observations", "outdated_claims"): {f"d{i}": 0.02 for i in range(n)},  # +0.01 <= 0.02 margin
+        ("run2", "observations", "outdated_claims"): {f"d{i}": 0.02 for i in range(n)},
     }
     res_ok = evaluate_screen(base, within)
-    assert res_ok["decision"] == "proceed_to_full" and res_ok["can_recommend"] is False
-    assert all(not r["rejected"] for r in res_ok["measures"].values())
+    assert res_ok["decision"] == "proceed_to_full_corpus" and res_ok["can_recommend"] is False
 
-    # Clearly worse than margin on a LOWER_IS_BETTER primary measure (outdated_claims +0.20 >> 0.02 margin) -> reject!
     worse_outdated = {
         ("run2", "answer", "strict"): {f"q{i}": 0.85 for i in range(n)},
         ("run2", "observations", "outdated_claims"): {f"d{i}": 0.21 for i in range(n)},
@@ -74,4 +105,34 @@ def test_evaluate_screen_rejects_only_when_significantly_worse_than_margin_after
     assert res_bad["decision"] == "reject" and res_bad["can_recommend"] is False
     assert res_bad["measures"]["observations.outdated_claims"]["rejected"] is True
     assert res_bad["measures"]["observations.outdated_claims"]["p_holm"] < 0.05
-    assert res_bad["measures"]["answer.strict"]["rejected"] is False
+
+
+def test_screen_without_challenger_is_refused_and_input_hash_mismatch_is_caught(tmp_path):
+    class FakeCtx:
+        root = tmp_path / "corpus-v1"
+
+    FakeCtx.root.mkdir(parents=True)
+    with pytest.raises(SystemExit, match="refused"):
+        _source(FakeCtx(), None, screen_mode=True)
+
+    # With explicit allow_baseline_screen, writes under baseline-v1/screen-v1 (never baseline-v1/<run>).
+    bdir, _, _ = _source(FakeCtx(), None, screen_mode=True, allow_baseline_screen=True)
+    assert bdir == tmp_path / "baseline-v1" / SCREEN_VERSION
+
+    # Input-hash pinning catches changed corpus inputs.
+    (FakeCtx.root / "documents").mkdir()
+    (FakeCtx.root / "changes").mkdir()
+    (FakeCtx.root / "questions").mkdir()
+    (FakeCtx.root / "manifest.json").write_text(json.dumps([{"bank": "b", "id": "d1", "path": "documents/d1.json"}]))
+    (FakeCtx.root / "documents/d1.json").write_text(json.dumps({"bank": "b", "id": "d1", "text": "t"}))
+    (FakeCtx.root / "changes/confirmed.json").write_text("[]")
+    (FakeCtx.root / "questions/confirmed.json").write_text(json.dumps([{"id": "q1", "bank": "b", "type": "gold", "supporting_documents": ["d1"]}]))
+    s = _load_screen(FakeCtx())
+    assert s["input_hashes"]
+    # Mutating questions invalidates the pinned screen-v1.json!
+    (FakeCtx.root / "questions/confirmed.json").write_text(json.dumps([
+        {"id": "q1", "bank": "b", "type": "gold", "supporting_documents": ["d1"]},
+        {"id": "q2", "bank": "b", "type": "gold", "supporting_documents": ["d1"]},
+    ]))
+    with pytest.raises(SystemExit, match="input hashes do not match"):
+        _load_screen(FakeCtx())

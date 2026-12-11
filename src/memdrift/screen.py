@@ -1,72 +1,101 @@
 """Versioned `screen-v1` tiered challenger screening (ADR 0003, DESIGN 2026-12-10 §3.1).
 
-A Screen is a fixed, stratified subset of a corpus version (~30 documents in complete change-history
-chains for `MODE=all`; ~60 stratified questions across all banks for `MODE=reflect`/`recall`).
-A Screen can ONLY reject a configuration (stop early before paying for a full-corpus evaluation),
-never recommend one on its own.
+A Screen is a fixed, stratified subset of a corpus version pinned to its input hashes:
+- `questions`: ~60 stratified questions across all `(bank, type)` strata (`MODE=reflect` on full `run2` banks);
+- `recall_questions`: ~60 stratified answerable questions with `supporting_documents` (`MODE=recall`);
+- `documents`: ~30 documents in complete change-history chains, capped at `max_docs` (`MODE=all`);
+- `replay_questions`: questions whose `supporting_documents` are all inside `documents` (`MODE=all`).
 
-Rejection requires at least one of:
+A Screen can ONLY reject a configuration (stop early before paying for a full-corpus evaluation),
+never recommend one on its own. Rejection requires at least one of:
 1. Failed-answer gate: `> 0` failed or empty answers after retry (unless `ALLOW_FAILED=1`).
-2. Holm-corrected one-sided paired permutation test (`p_holm < alpha`) across the screened primary
-   measures showing the configuration is worse than a primary margin (`mean_diff < -margin`,
-   oriented so negative = worse).
+2. Deterministic Recall gate: failed recall queries (unless `ALLOW_FAILED=1`) or Recall primary
+   measures (`recall.ndcg_at_10`, `recall.recall_at_10`) falling outside their non-inferiority margins.
+3. Holm-corrected one-sided paired permutation test (`p_holm < alpha`, using `stats.paired_permutation`
+   with exact enumeration up to `n = 20`) across the screened primary measures.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 import statistics
+import sys
 from collections import defaultdict
-
-import numpy as np
 
 from . import measures, stats
 
 SCREEN_VERSION = "screen-v1"
-
-# Primary non-inferiority margins across all five stages (DESIGN.md §1 + ADR 0002).
-PRIMARY_MARGINS: dict[str, float] = {
-    "facts.vital_recall": 0.05,
-    "facts.precision": 0.02,
-    "observations.outdated_claims": 0.02,
-    "nugget_recall.nugget_recall": 0.05,
-    "page.outdated_claims": 0.02,
-    "answer.strict": 0.05,
-    "answer.nugget_recall": 0.05,
-    "recall.ndcg_at_10": 0.03,
-    "recall.recall_at_10": 0.05,
-}
+PRIMARY_MARGINS = measures.ALL_PRIMARY_MARGINS
+RECALL_PRIMARIES = ("recall.ndcg_at_10", "recall.recall_at_10")
 
 
-def select_questions(questions: list[dict], target: int = 60, seed: int = 1) -> list[str]:
-    """Deterministic stratified selection of `target` questions round-robin across `(bank, type)`."""
+def _round_robin(buckets: dict, target: int) -> list:
+    picked = []
+    keys = sorted(buckets)
+    while len(picked) < target:
+        added = False
+        for key in keys:
+            if buckets[key] and len(picked) < target:
+                picked.append(buckets[key].pop(0))
+                added = True
+        if not added:
+            break
+    return picked
+
+
+def _input_hash(obj) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def input_hashes(docs: list[dict], histories: list[dict], questions: list[dict]) -> dict[str, str]:
+    """Stable hashes of the corpus inputs so a stale `screen-v1.json` is never silently reused."""
+    return {
+        "documents": _input_hash(sorted((d["bank"], d["id"]) for d in docs)),
+        "histories": _input_hash(sorted((h.get("bank", ""), h.get("subject", ""),
+                                         tuple(s.get("document_id", "") for s in (h.get("states") or [])))
+                                        for h in histories)),
+        "questions": _input_hash(sorted((q["id"], q.get("bank", ""), q.get("type", ""),
+                                         tuple(q.get("supporting_documents") or ()))
+                                        for q in questions)),
+    }
+
+
+def select_questions(questions: list[dict], target: int = 60, seed: int = 1, *,
+                     answerable_only: bool = False, allowed_docs: set[tuple[str, str]] | None = None) -> list[str]:
+    """Deterministic stratified selection of up to `target` questions round-robin across `(bank, type)`.
+
+    - `answerable_only=True`: keep only questions with non-empty `supporting_documents` (for `MODE=recall`).
+    - `allowed_docs`: keep only questions whose every supporting document is in `allowed_docs` (for `MODE=all`)."""
     rng = random.Random(seed)
     strata: dict[tuple[str, str], list[str]] = defaultdict(list)
     for q in questions:
+        supp = q.get("supporting_documents") or []
+        if answerable_only and not supp:
+            continue
+        if allowed_docs is not None:
+            bank = q.get("bank", "")
+            if supp and not all((bank, d) in allowed_docs for d in supp):
+                continue
+            if not supp and not any(b == bank for b, _ in allowed_docs):
+                continue
         strata[(q.get("bank", ""), q.get("type", ""))].append(q["id"])
     for key in sorted(strata):
         strata[key].sort()
         rng.shuffle(strata[key])
-    picked: list[str] = []
-    keys = sorted(strata)
-    while len(picked) < target:
-        added = False
-        for key in keys:
-            if strata[key] and len(picked) < target:
-                picked.append(strata[key].pop(0))
-                added = True
-        if not added:
-            break
-    return sorted(picked)
+    return sorted(_round_robin(strata, target))
 
 
-def select_documents(docs: list[dict], histories: list[dict], target: int = 30, seed: int = 1) -> list[list[str]]:
-    """Select complete multi-document change-history chains (~`target` docs) without splitting any
-    change history. Connected components of documents sharing a history are added whole, round-robin
-    across banks; remaining solo documents top up to `target` if needed."""
+def select_documents(docs: list[dict], histories: list[dict], target: int = 30, seed: int = 1, *,
+                     max_docs: int | None = None) -> list[list[str]]:
+    """Select complete multi-document change-history chains (~`target` docs, capped at `max_docs`)
+    without splitting any change history. Chains that would push the selection past `max_docs` are
+    skipped; remaining solo documents top up to `target` if needed."""
+    cap = max_docs if max_docs is not None else max(target, target + 10)
     rng = random.Random(seed)
     valid = {(d["bank"], d["id"]) for d in docs}
-    # Build connected components per bank from confirmed change histories.
     adj: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
     in_history: set[tuple[str, str]] = set()
     for h in histories:
@@ -96,7 +125,6 @@ def select_documents(docs: list[dict], histories: list[dict], target: int = 30, 
 
     for bank in sorted(chains_by_bank):
         rng.shuffle(chains_by_bank[bank])
-        # Prefer smaller chains first so we stay close to target while covering multiple histories.
         chains_by_bank[bank].sort(key=len)
 
     chosen: set[tuple[str, str]] = set()
@@ -104,13 +132,15 @@ def select_documents(docs: list[dict], histories: list[dict], target: int = 30, 
     while len(chosen) < target:
         added = False
         for bank in banks:
-            if chains_by_bank[bank] and len(chosen) < target:
-                chosen.update(chains_by_bank[bank].pop(0))
+            if len(chosen) >= target:
+                break
+            fitting = [i for i, ch in enumerate(chains_by_bank[bank]) if len(chosen) + len(ch) <= cap]
+            if fitting:
+                chosen.update(chains_by_bank[bank].pop(fitting[0]))
                 added = True
         if not added:
             break
 
-    # Top up with solo docs round-robin across banks if complete chains did not reach target.
     if len(chosen) < target:
         solos: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for d in sorted(docs, key=lambda x: (x["bank"], x["id"])):
@@ -119,59 +149,58 @@ def select_documents(docs: list[dict], histories: list[dict], target: int = 30, 
                 solos[d["bank"]].append(key)
         for bank in sorted(solos):
             rng.shuffle(solos[bank])
-        sbanks = sorted(solos)
-        while len(chosen) < target:
-            added = False
-            for bank in sbanks:
-                if solos[bank] and len(chosen) < target:
-                    chosen.add(solos[bank].pop(0))
-                    added = True
-            if not added:
-                break
+        for item in _round_robin(solos, min(target, cap) - len(chosen)):
+            chosen.add(item)
 
+    if len(chosen) > cap:
+        print(f"warning: screen-v1 selected {len(chosen)} docs (cap {cap})", file=sys.stderr)
     return [[b, i] for b, i in sorted(chosen)]
 
 
 def build_screen(docs: list[dict], histories: list[dict], questions: list[dict], *,
-                 target_docs: int = 30, target_questions: int = 60, seed: int = 1) -> dict:
+                 target_docs: int = 30, max_docs: int | None = None,
+                 target_questions: int = 60, seed: int = 1) -> dict:
+    cap = max_docs if max_docs is not None else max(target_docs, target_docs + 10)
+    selected_docs = select_documents(docs, histories, target=target_docs, seed=seed, max_docs=cap)
+    doc_set = {tuple(x) for x in selected_docs}
+    reflect_qs = select_questions(questions, target=target_questions, seed=seed)
+    recall_qs = select_questions(questions, target=target_questions, seed=seed, answerable_only=True)
+    replay_qs = select_questions(questions, target=target_questions, seed=seed, allowed_docs=doc_set)
     return {
         "version": SCREEN_VERSION,
         "seed": seed,
-        "documents": select_documents(docs, histories, target=target_docs, seed=seed),
-        "questions": select_questions(questions, target=target_questions, seed=seed),
+        "targets": {"docs": target_docs, "max_docs": cap, "questions": target_questions},
+        "counts": {
+            "documents": len(selected_docs),
+            "questions": len(reflect_qs),
+            "recall_questions": len(recall_qs),
+            "replay_questions": len(replay_qs),
+        },
+        "input_hashes": input_hashes(docs, histories, questions),
+        "documents": selected_docs,
+        "questions": reflect_qs,
+        "recall_questions": recall_qs,
+        "replay_questions": replay_qs,
     }
 
 
-def _one_sided_worse_p(diffs: list[float], margin: float, n_perm: int = 20_000, seed: int = 0) -> float:
-    """One-sided paired sign-flip permutation p-value for H1: mean(diffs) < -margin.
-
-    `diffs` must already be oriented so negative = worse. Shifting by +margin tests mean(d + margin) < 0."""
-    shifted = np.asarray([x + margin for x in diffs], dtype=float)
-    obs = float(shifted.mean())
-    if obs >= 0.0:
-        return 1.0
-    if float(shifted.std()) == 0.0:
-        return 0.0
-    rng = np.random.default_rng(seed)
-    signs = rng.choice((-1.0, 1.0), size=(n_perm, len(shifted)))
-    perm_means = (signs * shifted).mean(axis=1)
-    return float((np.sum(perm_means <= obs) + 1) / (n_perm + 1))
-
-
-def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, allow_failed: bool = False,
-                    alpha: float = 0.05) -> dict:
+def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, failed_recall: int = 0,
+                    allow_failed: bool = False, alpha: float = 0.05,
+                    clusters: dict[str, str] | None = None) -> dict:
     """Evaluate a `screen-v1` challenger run against baseline.
 
-    Returns `decision`: `"reject"` or `"proceed_to_full"` (NEVER `"recommend"`).
-    Applies Holm correction across all screened primary measures (ADR 0003)."""
+    Returns `decision`: `"reject"` or `"proceed_to_full_corpus"` (NEVER `"recommend"`).
+    Raises `ValueError` if no primary measure has at least 2 paired units (never passes on empty data)."""
     reasons: list[str] = []
     if failed_answers > 0 and not allow_failed:
         reasons.append(f"failed_answer_gate: {failed_answers} failed/empty answer(s) (set ALLOW_FAILED=1 to override)")
+    if failed_recall > 0 and not allow_failed:
+        reasons.append(f"recall_gate: {failed_recall} failed recall query(ies) (set ALLOW_FAILED=1 to override)")
 
     rows: dict[str, dict] = {}
     for key in sorted(PRIMARY_MARGINS):
         stage, measure = key.split(".", 1)
-        b_vals, c_vals = [], []
+        b_vals, c_vals, unit_clusters = [], [], []
         for (run, s2, m2), vals in chal.items():
             if (s2, m2) != (stage, measure):
                 continue
@@ -180,16 +209,18 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, allow_fa
                 if v is not None and bv.get(u) is not None:
                     b_vals.append(bv[u])
                     c_vals.append(v)
+                    if clusters and u in clusters:
+                        unit_clusters.append(clusters[u])
         if len(b_vals) < 2:
             continue
         lower_better = key in measures.LOWER_IS_BETTER
         raw_diffs = [c - b for b, c in zip(b_vals, c_vals)]
-        # Orient diffs so negative = worse than baseline.
         oriented = [-x for x in raw_diffs] if lower_better else raw_diffs
         margin = PRIMARY_MARGINS[key]
-        p_raw = _one_sided_worse_p(oriented, margin)
-        rows[key] = {
+        p_raw = stats.paired_permutation(oriented, n_perm=20_000, seed=0, alternative="less", margin=margin)
+        row = {
             "n": len(b_vals),
+            "n_clusters": len(set(unit_clusters)) if len(unit_clusters) == len(b_vals) else len(b_vals),
             "mean_base": statistics.fmean(b_vals),
             "mean_chal": statistics.fmean(c_vals),
             "mean_diff": statistics.fmean(raw_diffs),
@@ -197,6 +228,20 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, allow_fa
             "lower_is_better": lower_better,
             "p_one_sided": p_raw,
         }
+        # Deterministic Recall gate (ADR 0003): recall primaries falling outside their non-inferiority margin.
+        if key in RECALL_PRIMARIES:
+            cl = unit_clusters if len(unit_clusters) == len(oriented) else None
+            ni = stats.non_inferior(oriented, margin, clusters=cl, conf=1 - alpha)
+            row["lower"] = ni.lower
+            row["within_margin"] = ni.passed
+            if not ni.passed:
+                reasons.append(
+                    f"recall_gate: {key} outside margin {margin:.2f} (diff={row['mean_diff']:+.3f}, lo={ni.lower:+.3f}, k={ni.n_clusters})"
+                )
+        rows[key] = row
+
+    if not rows and not reasons:
+        raise ValueError("screen-check found no paired primary measures with n >= 2; refusing to proceed on empty data")
 
     keys = list(rows)
     if keys:
@@ -205,15 +250,18 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, allow_fa
             rejected = ph < alpha
             rows[key]["rejected"] = rejected
             if rejected:
-                reasons.append(f"{key}: worse than margin {rows[key]['margin']:.2f} (diff={rows[key]['mean_diff']:+.3f}, p_holm={ph:.3f})")
+                reasons.append(
+                    f"{key}: worse than margin {rows[key]['margin']:.2f} (diff={rows[key]['mean_diff']:+.3f}, p_holm={ph:.3f})"
+                )
 
-    decision = "reject" if reasons else "proceed_to_full"
+    decision = "reject" if reasons else "proceed_to_full_corpus"
     return {
         "version": SCREEN_VERSION,
         "decision": decision,
         "can_recommend": False,
         "note": "A Screen can only reject a configuration, never recommend one on its own.",
         "failed_answers": failed_answers,
+        "failed_recall": failed_recall,
         "reasons": reasons,
         "measures": rows,
     }
