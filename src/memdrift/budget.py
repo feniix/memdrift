@@ -15,17 +15,117 @@ import json
 import sys
 import threading
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 # USD per million tokens. Thinking tokens bill as output. Check against the provider's price
 # page before each evaluation; the estimate is only as good as these numbers.
+# Cached input defaults to `in` unless explicitly set in `$MEMDRIFT_HOME/prices.toml` or challenger `.conf`.
 PRICES = {  # USD per 1M tokens, ai.google.dev pricing page (updated 2026-10-27)
     "gemini-4-neon": {"in": 3.00, "out": 15.00},
     "gemini-4-hydrogen": {"in": 1.50, "out": 7.50},
     "gemini-3.8-flash": {"in": 0.75, "out": 3.75},  # until 2026-12-31; $1.50 / $7.50 from 2027-01-01
 }
+
+
+def is_non_llm_trace(entry: dict) -> bool:
+    """True for embedding or rerank calls traced alongside LLM calls in Hindsight v1.3.1."""
+    scope = str(entry.get("scope") or "")
+    return scope == "rerank" or scope.startswith("embedding_")
+
+
+def load_prices(home: Path | None = None) -> dict[str, dict[str, float]]:
+    """Verified default prices merged with optional `$MEMDRIFT_HOME/prices.toml` overrides.
+
+    Example `$MEMDRIFT_HOME/prices.toml`:
+        [models."gpt-6.1-sol"]
+        in = 2.50
+        cached = 0.25
+        out = 10.00
+    """
+    table: dict[str, dict[str, float]] = {k: dict(v) for k, v in PRICES.items()}
+    if home is None:
+        return table
+    path = Path(home) / "prices.toml"
+    if not path.exists():
+        return table
+    try:
+        raw = tomllib.loads(path.read_text())
+    except Exception as e:
+        print(f"warning: ignoring invalid {path}: {e}", file=sys.stderr)
+        return table
+    for model, entry in (raw.get("models") or {}).items():
+        if isinstance(entry, dict) and "in" in entry and "out" in entry:
+            try:
+                p = {"in": float(entry["in"]), "out": float(entry["out"])}
+                if "cached" in entry:
+                    p["cached"] = float(entry["cached"])
+            except (TypeError, ValueError) as e:
+                print(f"warning: ignoring invalid price for {model!r} in {path}: {e}", file=sys.stderr)
+                continue
+            table[model] = p
+    return table
+
+
+def _lookup_price(model: str, prices: dict[str, dict[str, float]]) -> dict[str, float] | None:
+    if not model:
+        return None
+    if model in prices:
+        return prices[model]
+    short = model.rsplit("/", 1)[-1]
+    return prices.get(short)
+
+
+def _model_matches(call_model: str, target_model: str | None) -> bool:
+    """Match a traced model against a challenger `.conf` MODEL. Never matches when target_model is empty."""
+    if not target_model:
+        return False
+    return call_model == target_model or call_model.rsplit("/", 1)[-1] == target_model.rsplit("/", 1)[-1]
+
+
+def trace_cost_usd(summaries: list[dict], prices: dict[str, dict[str, float]] | None = None,
+                   override: dict[str, float] | None = None, *, override_model: str | None = None,
+                   has_error: bool = False) -> dict:
+    """Compute token totals, latency and USD from `/llm-requests` LLM summary entries.
+
+    Embedding/rerank scopes are excluded defensively. Empty summaries or trace fetch errors return
+    `usd=None, price_status="no traces"` (never $0). `override` applies ONLY to calls matching
+    `override_model` (never when `override_model` is empty); unlisted models return `"price: unset"`."""
+    table = prices if prices is not None else PRICES
+    llm_rows = [s for s in summaries if not is_non_llm_trace(s)]
+    base = {
+        "calls": len(llm_rows),
+        "input_tokens": sum(int(s.get("input_tokens") or 0) for s in llm_rows),
+        "cached_tokens": sum(int(s.get("cached_tokens") or 0) for s in llm_rows),
+        "output_tokens": sum(int(s.get("output_tokens") or 0) for s in llm_rows),
+        "thoughts_tokens": sum(int(s.get("thoughts_tokens") or 0) for s in llm_rows),
+        "duration_ms": sum(int(s.get("duration_ms") or 0) for s in llm_rows),
+    }
+    if has_error or not llm_rows:
+        return {**base, "usd": None, "price_status": "no traces", "unpriced_models": []}
+    total_usd = 0.0
+    unpriced: set[str] = set()
+    for s in llm_rows:
+        m = str(s.get("model") or "")
+        if override is not None and _model_matches(m, override_model):
+            p = override
+        else:
+            p = _lookup_price(m, table)
+        if p is None:
+            unpriced.add(m or "unknown")
+            continue
+        in_tok = int(s.get("input_tokens") or 0)
+        cached_tok = min(in_tok, int(s.get("cached_tokens") or 0))
+        out_tok = int(s.get("output_tokens") or 0) + int(s.get("thoughts_tokens") or 0)
+        p_in = float(p["in"])
+        p_cached = float(p.get("cached", p_in))
+        p_out = float(p["out"])
+        total_usd += ((in_tok - cached_tok) * p_in + cached_tok * p_cached + out_tok * p_out) / 1e6
+    if unpriced:
+        return {**base, "usd": None, "price_status": "price: unset", "unpriced_models": sorted(unpriced)}
+    return {**base, "usd": round(total_usd, 6), "price_status": "priced", "unpriced_models": []}
 
 
 class BudgetStop(RuntimeError):

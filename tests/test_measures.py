@@ -3,13 +3,16 @@
 import math
 
 from memdrift.measures import (
+    answer_attribution,
     answer_measures,
     compare,
+    cost_comparison,
     fact_measures,
     noise_floor,
     nugget_recall_measures,
     observation_measures,
     recall_ir_measures,
+    trace_cost_by_stage,
 )
 from memdrift.replay import collapse_documents
 
@@ -161,3 +164,46 @@ def test_compare_uses_clustered_non_inferiority_and_keeps_secondary_out_of_holm(
     assert r["recall.recall_at_10"]["lower"] < -0.05
     assert r["recall.mrr"]["p_holm"] is None and r["recall.mrr"]["verdict"] == "secondary"
     assert r["recall.obs_ndcg_at_10"]["p_holm"] is None and r["recall.obs_ndcg_at_10"]["verdict"] == "diagnostic"
+
+
+def test_answer_attribution_handles_v131_stripped_tool_results_observations_and_old_rows():
+    ok_lab = {"grade": "correct", "outdated": "no", "nuggets": {}, "claims": []}
+    bad_lab = {"grade": "incorrect", "outdated": "no", "nuggets": {}, "claims": []}
+    # Correct answer -> ok
+    assert answer_attribution({}, ok_lab, ["doc1"]) == "ok"
+    # Errored reflect call -> error (never miscounted as retrieval miss)
+    assert answer_attribution({"error": "HTTP 504 timeout", "based_on": {}, "tool_calls": []}, bad_lab, ["doc1"]) == "error"
+    # Old row predating tool_calls capture -> unknown
+    assert answer_attribution({"based_on": {}}, bad_lab, ["doc1"]) == "unknown"
+    # Exact document_id set matching: "doc12" must NOT match "doc1"!
+    assert answer_attribution({"based_on": {"memories": [{"document_id": "doc12"}]}, "tool_calls": []}, bad_lab, ["doc1"]) == "retrieval"
+    # v1.3.1 stripped tool result (no document_id, only id & text): resolved via text_to_docs -> reasoning miss!
+    stripped_tool = [{"output": {"results": [{"id": "m1", "type": "world", "text": "The cap is 100."}]}}]
+    assert answer_attribution({"based_on": {}, "tool_calls": stripped_tool}, bad_lab, ["doc1"],
+                              text_to_docs={"The cap is 100.": {"doc1"}}) == "reasoning"
+    # Observation-only answer whose text cannot be resolved to doc_ids -> unresolved (not miscounted as retrieval)
+    obs_only = {"based_on": {"memories": [{"id": "o1", "type": "observation", "text": "Summary of cap"}]}, "tool_calls": []}
+    assert answer_attribution(obs_only, bad_lab, ["doc1"]) == "unresolved"
+    # Observation resolved via text_to_docs -> reasoning
+    assert answer_attribution(obs_only, bad_lab, ["doc1"], text_to_docs={"Summary of cap": {"doc1"}}) == "reasoning"
+    # Failed unanswerable -> unanswerable_miss
+    assert answer_attribution({"tool_calls": []}, bad_lab, [], unanswerable=True) == "unanswerable_miss"
+
+
+def test_cost_comparison_totals_only_shared_stages_and_handles_no_traces():
+    base_t = trace_cost_by_stage({
+        "retain": ([{"model": "gemini-4-neon", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 5000}], False),
+        "reflect": ([{"model": "gemini-4-neon", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 2000}], False),
+    })
+    chal_t = trace_cost_by_stage({
+        "reflect": ([{"model": "gemini-3.8-flash", "input_tokens": 1_000_000, "cached_tokens": 0, "output_tokens": 0, "duration_ms": 1000}], False),
+    })
+    cmp = cost_comparison(base_t, chal_t, base_quality=0.80, chal_quality=0.85)
+    # Retain is baseline-only -> chal_price_status is "no traces", NOT $0, and total sums ONLY shared ["reflect"].
+    assert cmp["retain"]["chal_usd"] is None and cmp["retain"]["chal_price_status"] == "no traces"
+    assert cmp["total"]["shared_stages"] == ["reflect"]
+    assert abs(cmp["total"]["base_usd"] - 3.00) < 1e-6
+    assert abs(cmp["total"]["chal_usd"] - 0.75) < 1e-6
+    assert abs(cmp["total"]["delta_usd"] - (-2.25)) < 1e-6
+    assert abs(cmp["total"]["chal_quality_per_dollar"] - (0.85 / 0.75)) < 1e-3
+    assert cmp["retain"]["chal_quality_per_dollar"] is None

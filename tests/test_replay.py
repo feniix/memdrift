@@ -273,3 +273,104 @@ def test_unmigrated_nugget_recall_guard_and_dry_run_migration(tmp_path):
     step_migrate_nugget_recall(FakeCtx(), apply=True)
     assert not legacy.exists() and (legacy.parent / "nugget_recall" / "doc1.json").exists()
     _check_unmigrated_nugget_recall(tmp_path / "score-v1" / "stage-labels-v2" / "labels")
+
+
+def test_archive_traces_excludes_embed_rerank_and_records_fetch_errors(tmp_path):
+    class TraceBench(FakeBench):
+        fail_traces = False
+
+        def llm_requests(self, bank, *, start_date=None, end_date=None, operation=None, call_type="llm", page=500):
+            if self.fail_traces:
+                raise RuntimeError("GET /llm-requests: HTTP 404")
+            return [
+                {"id": "t1", "operation": "retain", "scope": "retain", "model": "gemini-4-neon", "status": "success",
+                 "input_tokens": 1000, "cached_tokens": 200, "output_tokens": 150, "thoughts_tokens": 0,
+                 "duration_ms": 500, "input": [{"role": "user", "content": "big prompt"}], "output": {"facts": [1]}, "error": None},
+                {"id": "t2", "operation": "retain", "scope": "retain", "model": "gemini-4-neon", "status": "error",
+                 "input_tokens": 500, "cached_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                 "duration_ms": 200, "input": [{"role": "user", "content": "failed prompt"}], "output": None, "error": "timeout"},
+                # Embedding and rerank scopes must be filtered out of LLM totals and payloads.
+                {"id": "t3", "operation": "retain", "scope": "embedding_retain", "model": "local-embed", "status": "success",
+                 "input_tokens": 800, "cached_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                 "duration_ms": 50, "input": "embed", "output": None, "error": None},
+                {"id": "t4", "operation": "reflect", "scope": "rerank", "model": "ms-marco", "status": "success",
+                 "input_tokens": 300, "cached_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                 "duration_ms": 20, "input": "rerank", "output": None, "error": None},
+            ]
+
+    bench = TraceBench()
+    r = Replay(bench, tmp_path / "out", sleep=lambda s: None)
+    r.archive_traces("v1::x", "retain", "x", "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z", operation="retain")
+    ret = json.loads((tmp_path / "out" / "traces/retain-x.json").read_text())
+    assert ret["totals"]["calls"] == 2 and ret["totals"]["errors"] == 1
+    assert ret["totals"]["input_tokens"] == 1500 and ret["totals"]["cached_tokens"] == 200
+    assert [p["id"] for p in ret["payloads"]] == ["t2"]  # only failed retain call keeps payload; embed/rerank excluded
+
+    # For reflect, every LLM call keeps its full payload; a second call deduplicates by id.
+    r.archive_traces("v1::x", "reflect", "x", "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z", operation="reflect")
+    r.archive_traces("v1::x", "reflect", "x", "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z", operation="reflect")
+    ref = json.loads((tmp_path / "out" / "traces/reflect-x.json").read_text())
+    assert ref["totals"]["calls"] == 2
+    assert [p["id"] for p in ref["payloads"]] == ["t1", "t2"]
+
+    # Failed trace fetch (e.g., HTTP 404) records error and totals=None, never fake $0.
+    bench.fail_traces = True
+    r.archive_traces("v1::x", "refresh", "x", "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z")
+    err_rec = json.loads((tmp_path / "out" / "traces/refresh-x.json").read_text())
+    assert err_rec["error"] and err_rec["totals"] is None and err_rec["summaries"] == []
+
+
+def test_resumed_reflect_uses_earliest_kept_answer_started_for_trace_window(tmp_path):
+    windows = []
+
+    class WindowBench(FakeBench):
+        def llm_requests(self, bank, *, start_date=None, end_date=None, operation=None, call_type="llm", page=500):
+            windows.append((start_date, end_date))
+            return []
+
+    out = tmp_path / "out"
+    out.mkdir()
+    # Pre-seed a partial reflect file with an earlier kept answer.
+    (out / "reflect-b.json.partial").write_text(json.dumps({
+        "bank": "b", "budget": "low",
+        "answers": [{"id": "q1", "question": "Q1?", "started": "2026-12-01T10:00:00+00:00",
+                     "ended": "2026-12-01T10:00:05+00:00", "answer": "a1", "error": None}],
+    }))
+    r = Replay(WindowBench(), out, sleep=lambda s: None)
+    r.reflect("b", [{"id": "q1", "question": "Q1?"}, {"id": "q2", "question": "Q2?"}], "reflect-b.json")
+    assert windows and windows[0][0] == "2026-12-01T10:00:00+00:00"
+
+
+def test_consolidation_includes_consolidation_dedup_and_retries_failed_traces_without_failing_stage(tmp_path):
+    class ConsBench(FakeBench):
+        fail_traces = True
+
+        def llm_requests(self, bank, *, start_date=None, end_date=None, operation=None, call_type="llm", page=500):
+            if self.fail_traces:
+                raise RuntimeError("HTTP 503")
+            return [
+                {"id": "c1", "operation": "consolidation", "scope": "consolidation", "model": "gemini-4-neon",
+                 "status": "success", "input_tokens": 1000, "cached_tokens": 0, "output_tokens": 100, "duration_ms": 200},
+                {"id": "c2", "operation": "consolidation_dedup", "scope": "consolidation_dedup", "model": "gemini-4-neon",
+                 "status": "success", "input_tokens": 500, "cached_tokens": 0, "output_tokens": 50, "duration_ms": 100},
+                {"id": "other", "operation": "reflect", "scope": "reflect", "model": "gemini-4-neon",
+                 "status": "success", "input_tokens": 9999, "cached_tokens": 0, "output_tokens": 999, "duration_ms": 999},
+            ]
+
+    bench = ConsBench()
+    out = tmp_path / "out"
+    r = Replay(bench, out, sleep=lambda s: None)
+    # First run: trace fetch fails, yet consolidate still saves cleanly and does not raise.
+    r.consolidate("v1::x", "consolidate-x.json")
+    assert (out / "consolidate-x.json").exists()
+    assert json.loads((out / "traces/consolidation-x.json").read_text())["error"]
+
+    # Corrupt trace file must not fail a rerun either; once trace endpoint recovers, rerun re-archives both consolidation & consolidation_dedup.
+    (out / "traces/consolidation-x.json").write_text("{corrupt json")
+    bench.fail_traces = False
+    bench.calls.clear()
+    r.consolidate("v1::x", "consolidate-x.json")
+    assert bench.calls == []  # consolidation itself was NOT re-run
+    rec = json.loads((out / "traces/consolidation-x.json").read_text())
+    assert rec["error"] is None and rec["totals"]["calls"] == 2
+    assert {s["operation"] for s in rec["summaries"]} == {"consolidation", "consolidation_dedup"}

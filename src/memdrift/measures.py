@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 import statistics
 
-from . import stats
+from . import budget, stats
 
 CREDIT = {"full": 1.0, "partial": 0.5}
 
@@ -181,3 +181,147 @@ def compare(base: dict, chal: dict, alpha: float = 0.05, clusters: dict[str, str
         elif k in SECONDARY:
             rows[k].update(p_holm=None, verdict="diagnostic" if k.startswith("recall.obs_") else "secondary")
     return rows
+
+
+def _resolve_recalled_docs(obj, memory_to_docs: dict[str, set[str]], text_to_docs: dict[str, set[str]]) -> tuple[set[str], bool]:
+    """Recursively resolve recalled items in `based_on` and `tool_calls` to `document_id`s.
+
+    In Hindsight v1.3.1, reflect strips `document_id` from tool results (`_UNREAD_RESULT_FIELDS`),
+    keeping `id` and `text` (and `source_fact_ids` on observations). Returns `(resolved_docs, has_unresolved)`."""
+    docs: set[str] = set()
+    unresolved = False
+    if isinstance(obj, dict):
+        did = obj.get("document_id")
+        if isinstance(did, str) and did:
+            docs.add(did)
+        elif "text" in obj and isinstance(obj.get("text"), str) and (
+            "id" in obj or "type" in obj or "fact_type" in obj or "name" in obj
+        ):
+            matched: set[str] = set()
+            mid = obj.get("id")
+            if isinstance(mid, str) and mid in memory_to_docs:
+                matched |= memory_to_docs[mid]
+            for sfid in obj.get("source_fact_ids") or []:
+                if isinstance(sfid, str) and sfid in memory_to_docs:
+                    matched |= memory_to_docs[sfid]
+            txt = obj["text"].strip()
+            if txt in text_to_docs:
+                matched |= text_to_docs[txt]
+            if matched:
+                docs |= matched
+            else:
+                unresolved = True
+        elif "name" in obj and isinstance(obj.get("content"), str):
+            unresolved = True
+        for k, v in obj.items():
+            if k in ("document_id", "text"):
+                continue
+            d2, u2 = _resolve_recalled_docs(v, memory_to_docs, text_to_docs)
+            docs |= d2
+            unresolved = unresolved or u2
+    elif isinstance(obj, list):
+        for item in obj:
+            d2, u2 = _resolve_recalled_docs(item, memory_to_docs, text_to_docs)
+            docs |= d2
+            unresolved = unresolved or u2
+    return docs, unresolved
+
+
+def answer_attribution(answer_row: dict, label_row: dict, supporting_documents: list[str], *,
+                       unanswerable: bool = False, memory_to_docs: dict[str, set[str]] | None = None,
+                       text_to_docs: dict[str, set[str]] | None = None) -> str:
+    """Attribute a reflect answer outcome:
+    - `error`: the reflect call itself failed (HTTP/timeout error);
+    - `ok`: strict accuracy == 1.0;
+    - `unanswerable_miss`: failed to abstain on an unanswerable question;
+    - `unknown`: row predates `tool_calls` capture;
+    - `reasoning`: all supporting documents reached the model yet the answer failed;
+    - `unresolved`: some recalled items (observations/mental models/stripped tool results) could not
+      be mapped back to a document_id and not all supporting documents were resolved;
+    - `retrieval`: all recalled items resolved and at least one supporting document was absent."""
+    if answer_row.get("error"):
+        return "error"
+    if answer_measures(label_row, unanswerable=unanswerable)["strict"] == 1.0:
+        return "ok"
+    if unanswerable:
+        return "unanswerable_miss"
+    if "tool_calls" not in answer_row:
+        return "unknown"
+    gold = set(supporting_documents or [])
+    if not gold:
+        return "reasoning"
+    m_map = memory_to_docs or {}
+    t_map = text_to_docs or {}
+    d_based, u_based = _resolve_recalled_docs(answer_row.get("based_on"), m_map, t_map)
+    d_tools, u_tools = _resolve_recalled_docs(answer_row.get("tool_calls"), m_map, t_map)
+    seen = d_based | d_tools
+    if gold <= seen:
+        return "reasoning"
+    return "unresolved" if (u_based or u_tools) else "retrieval"
+
+
+def trace_cost_by_stage(traces_by_stage: dict[str, tuple[list[dict], bool]],
+                        prices: dict[str, dict[str, float]] | None = None,
+                        override: dict[str, float] | None = None, *,
+                        override_model: str | None = None) -> dict[str, dict]:
+    """Per-stage token/latency/USD summary from `{stage: (summaries, has_error)}`."""
+    out: dict[str, dict] = {}
+    for stage in sorted(traces_by_stage):
+        summaries, has_error = traces_by_stage[stage]
+        out[stage] = budget.trace_cost_usd(summaries, prices=prices, override=override,
+                                           override_model=override_model, has_error=has_error)
+    return out
+
+
+def cost_comparison(base_costs: dict[str, dict], chal_costs: dict[str, dict],
+                    base_quality: float | None = None, chal_quality: float | None = None) -> dict[str, dict]:
+    """Compare baseline vs challenger per-stage USD and compute totals over SHARED stages only.
+
+    Quality-per-dollar is computed only on the shared `total` row (and `reflect` when present),
+    for both baseline and challenger. Each side keeps its own `price_status` (`no traces` if absent)."""
+    stages = sorted(set(base_costs) | set(chal_costs))
+    shared = sorted(set(base_costs) & set(chal_costs))
+    out: dict[str, dict] = {}
+    for stage in stages:
+        b = base_costs.get(stage)
+        c = chal_costs.get(stage)
+        b_usd = None if b is None else b.get("usd")
+        c_usd = None if c is None else c.get("usd")
+        b_status = "no traces" if b is None else b.get("price_status", "no traces")
+        c_status = "no traces" if c is None else c.get("price_status", "no traces")
+        delta_usd = None if (b_usd is None or c_usd is None) else round(c_usd - b_usd, 6)
+        base_qpd = round(base_quality / b_usd, 4) if (stage == "reflect" and base_quality is not None and b_usd and b_usd > 0) else None
+        chal_qpd = round(chal_quality / c_usd, 4) if (stage == "reflect" and chal_quality is not None and c_usd and c_usd > 0) else None
+        out[stage] = {
+            "base_calls": 0 if b is None else b.get("calls", 0),
+            "chal_calls": 0 if c is None else c.get("calls", 0),
+            "base_tokens": 0 if b is None else (b.get("input_tokens", 0) + b.get("output_tokens", 0)),
+            "chal_tokens": 0 if c is None else (c.get("input_tokens", 0) + c.get("output_tokens", 0)),
+            "chal_cached_tokens": 0 if c is None else c.get("cached_tokens", 0),
+            "chal_duration_s": 0.0 if c is None else round(c.get("duration_ms", 0) / 1000.0, 1),
+            "base_usd": b_usd, "chal_usd": c_usd, "delta_usd": delta_usd,
+            "base_price_status": b_status, "chal_price_status": c_status,
+            "base_quality_per_dollar": base_qpd, "chal_quality_per_dollar": chal_qpd,
+        }
+    if shared:
+        b_all_priced = all(base_costs[s].get("usd") is not None for s in shared)
+        c_all_priced = all(chal_costs[s].get("usd") is not None for s in shared)
+        b_tot = round(sum(base_costs[s]["usd"] for s in shared), 6) if b_all_priced else None
+        c_tot = round(sum(chal_costs[s]["usd"] for s in shared), 6) if c_all_priced else None
+        b_st = "priced" if b_all_priced else next((base_costs[s]["price_status"] for s in shared if base_costs[s].get("usd") is None), "no traces")
+        c_st = "priced" if c_all_priced else next((chal_costs[s]["price_status"] for s in shared if chal_costs[s].get("usd") is None), "no traces")
+        out["total"] = {
+            "shared_stages": shared,
+            "base_calls": sum(base_costs[s].get("calls", 0) for s in shared),
+            "chal_calls": sum(chal_costs[s].get("calls", 0) for s in shared),
+            "base_tokens": sum(base_costs[s].get("input_tokens", 0) + base_costs[s].get("output_tokens", 0) for s in shared),
+            "chal_tokens": sum(chal_costs[s].get("input_tokens", 0) + chal_costs[s].get("output_tokens", 0) for s in shared),
+            "chal_cached_tokens": sum(chal_costs[s].get("cached_tokens", 0) for s in shared),
+            "chal_duration_s": round(sum(chal_costs[s].get("duration_ms", 0) for s in shared) / 1000.0, 1),
+            "base_usd": b_tot, "chal_usd": c_tot,
+            "delta_usd": None if (b_tot is None or c_tot is None) else round(c_tot - b_tot, 6),
+            "base_price_status": b_st, "chal_price_status": c_st,
+            "base_quality_per_dollar": round(base_quality / b_tot, 4) if (base_quality is not None and b_tot and b_tot > 0) else None,
+            "chal_quality_per_dollar": round(chal_quality / c_tot, 4) if (chal_quality is not None and c_tot and c_tot > 0) else None,
+        }
+    return out

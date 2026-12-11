@@ -17,6 +17,9 @@
 #   BENCH_ENV='...'    optional newline-separated HINDSIGHT_API_* overrides (embedder, reranker, etc.)
 #   API_KEY_TARGET=... recall mode: target HINDSIGHT_API_* env var name for API_KEY_VAR (e.g. HINDSIGHT_API_EMBEDDINGS_API_KEY)
 #   RECALL_PAID_CAP=.. recall mode: required user-approved USD cap when BENCH_ENV names a remote/paid embedder or reranker
+#   INPUT_USD=...      optional per-1M-token input price override for compare.md USD accounting
+#   CACHED_USD=...     optional per-1M-token cached input price override (defaults to INPUT_USD)
+#   OUTPUT_USD=...     optional per-1M-token output price override
 #   BASE=run2          reflect/recall mode: which baseline run's banks/snapshots to use
 # Steps (each resumes when rerun): copy or create the challenger's own database volume
 # (hindsight-chal-NAME[-RUN]-db; baseline volumes are only read), start the bench on it, run the
