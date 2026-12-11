@@ -30,7 +30,8 @@ _Avoid_: merge, dedup
 
 **Recall**:
 Hindsight's retrieval step: returning ranked facts and observations for a query using semantic,
-keyword, graph and temporal search plus reranking. Distinct from nugget recall.
+keyword, graph and temporal search plus reranking. Distinct from nugget recall (an evaluation
+measure) and IR Recall@k (a document-level retrieval metric).
 _Avoid_: search, retrieval (when naming the Hindsight stage), nugget recall
 
 **Refresh**:
@@ -45,8 +46,9 @@ _Avoid_: outdated (for this sense)
 ## Evaluation
 
 **Configuration**:
-Everything that can change memory quality and is compared as one unit: a model per role, a
-Hindsight version, a retain mission, an extraction mode, a reasoning effort.
+Everything that can change memory quality and is compared as one unit: a model per role, an
+embedder, a reranker, a Hindsight version, a retain mission, an extraction mode, a reasoning
+effort.
 _Avoid_: candidate, model (when more than the model differs)
 
 **Corpus**:
@@ -66,7 +68,8 @@ _Avoid_: phase, role (except for the model-per-role setting)
 
 **Screen**:
 A fixed, stratified subset of a corpus version used to reject clearly worse configurations cheaply
-before a full run. A screen can reject a configuration, never recommend one on its own.
+before a full-corpus evaluation. A screen can reject a configuration, never recommend one on its
+own.
 _Avoid_: smoke test, mini corpus, quick eval
 
 **Isolated run**:
@@ -105,8 +108,15 @@ _Avoid_: key item, SCU, proposition
 
 **Nugget recall**:
 The share of reference nuggets covered by an output (facts, observations, knowledge pages or
-answers), weighted by importance. An evaluation measure, distinct from Hindsight's recall stage.
+answers), weighted by importance. An evaluation measure, distinct from Hindsight's recall stage
+and from IR Recall@k.
 _Avoid_: recall (on its own)
+
+**Gold question**:
+A benchmark question drafted from the reference with answer nuggets, supporting documents (empty
+when unanswerable) and an outdated list, graded for strict accuracy. Distinct from reflect/page
+queries and synthetic probes.
+_Avoid_: test question, eval prompt
 
 **Claim**:
 One atomic assertion taken from an observation, knowledge page, mental model or reflect answer
