@@ -1193,6 +1193,63 @@ def step_noise(ctx: Ctx) -> None:
     print("\n".join(lines))
 
 
+def _load_conf_prices(conf_path: Path) -> dict[str, float] | None:
+    """Parse optional INPUT_USD / CACHED_USD / OUTPUT_USD overrides from a challenger `.conf` file."""
+    if not conf_path.exists():
+        return None
+    vals: dict[str, float] = {}
+    for line in conf_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip("'\"")
+        if k in ("INPUT_USD", "CACHED_USD", "OUTPUT_USD") and v:
+            vals[k] = float(v)
+    if "INPUT_USD" in vals and "OUTPUT_USD" in vals:
+        return {"in": vals["INPUT_USD"], "cached": vals.get("CACHED_USD", vals["INPUT_USD"]), "out": vals["OUTPUT_USD"]}
+    return None
+
+
+def _load_traces(root: Path, runs: tuple[str, ...]) -> dict[str, list[dict]]:
+    """Collect archived `/llm-requests` trace summaries by stage across `runs`."""
+    by_stage: dict[str, list[dict]] = {}
+    for run in runs:
+        tdir = root / run / "traces"
+        if not tdir.is_dir():
+            continue
+        for f in sorted(tdir.glob("*.json")):
+            data = load(f)
+            stage = data.get("stage") or f.stem.split("-", 1)[0]
+            by_stage.setdefault(stage, []).extend(data.get("summaries") or [])
+    return by_stage
+
+
+def _failure_attribution(ctx: Ctx, name: str) -> dict[str, int]:
+    """Count failed challenger reflect answers by attribution (`retrieval` vs `reasoning`)."""
+    base, sdir, runs = _source(ctx, name)
+    lab = sdir / "labels" / "claude"
+    qs = {q["id"]: q for q in load(ctx.root / "questions/confirmed.json")}
+    counts = {"ok": 0, "retrieval": 0, "reasoning": 0}
+    for run in runs:
+        ans_rows: dict[str, dict] = {}
+        for f in (base / run).glob("reflect-*.json"):
+            for a in load(f).get("answers", []):
+                ans_rows[a["id"]] = a
+        for f in (lab / run / "answer").glob("*.json"):
+            a_lab = load(f)["labels"]
+            qid = a_lab.get("id")
+            q = qs.get(qid, {})
+            if qid not in ans_rows:
+                continue
+            bucket = measures.answer_attribution(
+                ans_rows[qid], a_lab, q.get("supporting_documents") or [],
+                unanswerable=q.get("type") == "unanswerable",
+            )
+            counts[bucket] = counts.get(bucket, 0) + 1
+    return counts
+
+
 def step_compare(ctx: Ctx, name: str) -> None:
     """Challenger NAME vs the baseline, paired per unit and per run (the challenger's run1 was built
     on, or replayed like, baseline run1). Holm-corrected; the noise floor is shown beside each."""
@@ -1213,8 +1270,15 @@ def step_compare(ctx: Ctx, name: str) -> None:
     expected_recall = sum(1 for q in qs if q.get("supporting_documents"))
     noise = load(_score_dir(ctx) / "noise.json") if (_score_dir(ctx) / "noise.json").exists() else {}
     rows = measures.compare(base, chal, clusters=clusters)
-    out = _source(ctx, name)[1]
-    save(out / "compare.json", rows)
+    chal_root, out, chal_runs = _source(ctx, name)
+    base_root = _source(ctx, None)[0]
+    base_costs = measures.trace_cost_by_stage(_load_traces(base_root, chal_runs))
+    chal_costs = measures.trace_cost_by_stage(_load_traces(chal_root, chal_runs),
+                                              override=_load_conf_prices(chal_root / "challenger.conf"))
+    primary_q = (rows.get("answer.strict") or rows.get("recall.ndcg_at_10") or {}).get("mean_run2")
+    costs = measures.cost_comparison(base_costs, chal_costs, primary_quality=primary_q) if (base_costs or chal_costs) else {}
+    attrib = _failure_attribution(ctx, name)
+    save(out / "compare.json", {"measures": rows, "costs": costs, "attribution": attrib})
     lines = [f"# {name} vs baseline (gpt-6.1-sol), rubric {labels.rubric_hash()}, Claude labels", "",
              "Paired per unit over the challenger's runs. diff = challenger - baseline. Holm-corrected p over primary measures.",
              "Lower is better for: " + ", ".join(sorted(measures.LOWER_IS_BETTER)) + ".", ""]
@@ -1223,7 +1287,6 @@ def step_compare(ctx: Ctx, name: str) -> None:
         got_n = rows["recall.ndcg_at_10"]["n"]
         if got_n != expected_recall * n_runs:
             lines.append(f"**Warning:** paired recall n={got_n} (expected {expected_recall * n_runs} across {n_runs} run(s)).")
-        chal_root = _source(ctx, name)[0]
         trunc = sum(1 for r in chal_recall for f in (chal_root / r / "recall").glob("recall-*.json")
                     for row in load(f).get("results", []) if row.get("source_facts_truncated"))
         if trunc:
@@ -1242,6 +1305,22 @@ def step_compare(ctx: Ctx, name: str) -> None:
                        f"lo={r['lower']:+.3f} k={r['n_clusters']} > -{r['margin']:.2f})")
         lines.append(f"| {k} | {n_str} | {r['mean_run1']:.3f} | {r['mean_run2']:.3f} | {r['mean_diff']:+.3f} | {p_str} | "
                      f"{'' if de is None else f'{de:.3f}'} | {verdict} |")
+    if costs:
+        lines += ["", "## Token cost & latency (from /llm-requests traces)", "",
+                  "| stage | calls (base/chal) | chal tokens (cached) | chal latency | base USD | chal USD | delta USD | quality/$ |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for st, c in costs.items():
+            b_u = c["price_status"] if c["base_usd"] is None else f"${c['base_usd']:.4f}"
+            c_u = c["price_status"] if c["chal_usd"] is None else f"${c['chal_usd']:.4f}"
+            d_u = "" if c["delta_usd"] is None else f"{c['delta_usd']:+.4f}"
+            q_u = "" if c["quality_per_dollar"] is None else f"{c['quality_per_dollar']:.2f}"
+            lines.append(
+                f"| {st} | {c['base_calls']}/{c['chal_calls']} | {c['chal_tokens']:,} ({c['chal_cached_tokens']:,}) | "
+                f"{c['chal_duration_s']:.1f}s | {b_u} | {c_u} | {d_u} | {q_u} |"
+            )
+    if attrib["retrieval"] or attrib["reasoning"]:
+        lines += ["", "## Failure attribution (retrieval vs. reasoning)", "",
+                  f"- ok: {attrib['ok']}, retrieval misses: {attrib['retrieval']}, reasoning misses: {attrib['reasoning']}"]
     write_atomic(out / "compare.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
 

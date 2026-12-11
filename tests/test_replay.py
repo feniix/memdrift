@@ -273,3 +273,30 @@ def test_unmigrated_nugget_recall_guard_and_dry_run_migration(tmp_path):
     step_migrate_nugget_recall(FakeCtx(), apply=True)
     assert not legacy.exists() and (legacy.parent / "nugget_recall" / "doc1.json").exists()
     _check_unmigrated_nugget_recall(tmp_path / "score-v1" / "stage-labels-v2" / "labels")
+
+
+def test_archive_traces_keeps_summaries_for_all_and_full_payloads_selectively(tmp_path):
+    class TraceBench(FakeBench):
+        def llm_requests(self, bank, *, start_date=None, end_date=None, operation=None, page=500):
+            return [
+                {"id": "t1", "operation": "retain", "scope": "retain", "model": "gpt-6.1-sol", "status": "success",
+                 "input_tokens": 1000, "cached_tokens": 200, "output_tokens": 150, "thoughts_tokens": 0,
+                 "duration_ms": 500, "input": [{"role": "user", "content": "big prompt"}], "output": {"facts": [1]}, "error": None},
+                {"id": "t2", "operation": "retain", "scope": "retain", "model": "gpt-6.1-sol", "status": "error",
+                 "input_tokens": 500, "cached_tokens": 0, "output_tokens": 0, "thoughts_tokens": 0,
+                 "duration_ms": 200, "input": [{"role": "user", "content": "failed prompt"}], "output": None, "error": "timeout"},
+            ]
+
+    r = Replay(TraceBench(), tmp_path / "out", sleep=lambda s: None)
+    r.archive_traces("v1::x", "retain", "x", "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z")
+    ret = json.loads((tmp_path / "out" / "traces/retain-x.json").read_text())
+    assert ret["totals"]["calls"] == 2 and ret["totals"]["errors"] == 1
+    assert ret["totals"]["input_tokens"] == 1500 and ret["totals"]["cached_tokens"] == 200
+    assert [p["id"] for p in ret["payloads"]] == ["t2"]  # only the failed retain call keeps full payload
+
+    # For reflect, every call keeps its full payload; a second call deduplicates by id.
+    r.archive_traces("v1::x", "reflect", "x", "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z")
+    r.archive_traces("v1::x", "reflect", "x", "2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z")
+    ref = json.loads((tmp_path / "out" / "traces/reflect-x.json").read_text())
+    assert ref["totals"]["calls"] == 2
+    assert [p["id"] for p in ref["payloads"]] == ["t1", "t2"]

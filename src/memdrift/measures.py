@@ -3,10 +3,11 @@ set per document, question or page, plus the noise floor (§9) and paired challe
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 
-from . import stats
+from . import budget, stats
 
 CREDIT = {"full": 1.0, "partial": 0.5}
 
@@ -181,3 +182,55 @@ def compare(base: dict, chal: dict, alpha: float = 0.05, clusters: dict[str, str
         elif k in SECONDARY:
             rows[k].update(p_holm=None, verdict="diagnostic" if k.startswith("recall.obs_") else "secondary")
     return rows
+
+
+def answer_attribution(answer_row: dict, label_row: dict, supporting_documents: list[str], *,
+                       unanswerable: bool = False) -> str:
+    """Attribute a failed reflect answer to `retrieval` (not all supporting_documents reached the
+    model) vs `reasoning` (all supporting_documents arrived, or unanswerable failed to abstain)."""
+    if answer_measures(label_row, unanswerable=unanswerable)["strict"] == 1.0:
+        return "ok"
+    gold = set(supporting_documents or [])
+    if unanswerable or not gold:
+        return "reasoning"
+    blob = json.dumps({"based_on": answer_row.get("based_on"), "tool_calls": answer_row.get("tool_calls")},
+                      ensure_ascii=False, default=str)
+    seen = {d for d in gold if d in blob}
+    return "reasoning" if len(seen) == len(gold) else "retrieval"
+
+
+def trace_cost_by_stage(traces_by_stage: dict[str, list[dict]],
+                        prices: dict[str, dict[str, float]] | None = None,
+                        override: dict[str, float] | None = None) -> dict[str, dict]:
+    """Per-stage and total token/latency/USD summary from archived `/llm-requests` summaries."""
+    out: dict[str, dict] = {}
+    all_summaries: list[dict] = []
+    for stage in sorted(traces_by_stage):
+        ss = traces_by_stage[stage]
+        out[stage] = budget.trace_cost_usd(ss, prices=prices, override=override)
+        all_summaries.extend(ss)
+    if all_summaries:
+        out["total"] = budget.trace_cost_usd(all_summaries, prices=prices, override=override)
+    return out
+
+
+def cost_comparison(base_costs: dict[str, dict], chal_costs: dict[str, dict],
+                    primary_quality: float | None = None) -> dict[str, dict]:
+    """Compare baseline vs challenger per-stage USD and compute quality-per-dollar when priced."""
+    out: dict[str, dict] = {}
+    for stage in sorted(set(base_costs) | set(chal_costs)):
+        b, c = base_costs.get(stage) or {}, chal_costs.get(stage) or {}
+        b_usd, c_usd = b.get("usd"), c.get("usd")
+        delta_usd = None if (b_usd is None or c_usd is None) else round(c_usd - b_usd, 6)
+        qpd = round(primary_quality / c_usd, 4) if (primary_quality is not None and c_usd and c_usd > 0) else None
+        out[stage] = {
+            "base_calls": b.get("calls", 0), "chal_calls": c.get("calls", 0),
+            "base_tokens": (b.get("input_tokens", 0) + b.get("output_tokens", 0)),
+            "chal_tokens": (c.get("input_tokens", 0) + c.get("output_tokens", 0)),
+            "chal_cached_tokens": c.get("cached_tokens", 0),
+            "chal_duration_s": round((c.get("duration_ms", 0)) / 1000.0, 1),
+            "base_usd": b_usd, "chal_usd": c_usd, "delta_usd": delta_usd,
+            "quality_per_dollar": qpd,
+            "price_status": c.get("price_status") or b.get("price_status") or "price: unset",
+        }
+    return out
