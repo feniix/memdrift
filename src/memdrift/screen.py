@@ -29,8 +29,12 @@ from collections import defaultdict
 from . import measures, stats
 
 SCREEN_VERSION = "screen-v1"
-PRIMARY_MARGINS = measures.ALL_PRIMARY_MARGINS
-RECALL_PRIMARIES = ("recall.ndcg_at_10", "recall.recall_at_10")
+DEFAULT_SEED = 1
+DEFAULT_TARGETS = {"docs": 30, "max_docs": 40, "questions": 60}
+# Screen primaries: DESIGN §1 + ADR 0002 (includes Screen-only answer.outdated_claims without altering compare's Holm family).
+PRIMARY_MARGINS = {**measures.ALL_PRIMARY_MARGINS, "answer.outdated_claims": 0.02}
+SCREEN_LOWER_IS_BETTER = measures.LOWER_IS_BETTER | {"answer.outdated_claims"}
+RECALL_PRIMARIES = tuple(measures.PRIMARY_MARGINS)
 
 
 def _round_robin(buckets: dict, target: int) -> list:
@@ -220,7 +224,7 @@ def evaluate_screen(base: dict, chal: dict, *, failed_answers: int = 0, failed_r
             if seen_in_chal:
                 dropped_measures[key] = len(b_vals)
             continue
-        lower_better = key in measures.LOWER_IS_BETTER
+        lower_better = key in SCREEN_LOWER_IS_BETTER
         raw_diffs = [c - b for b, c in zip(b_vals, c_vals)]
         oriented = [-x for x in raw_diffs] if lower_better else raw_diffs
         margin = PRIMARY_MARGINS[key]

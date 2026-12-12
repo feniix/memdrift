@@ -741,27 +741,41 @@ def _load_screen(ctx: Ctx) -> dict:
             f"{path} input hashes do not match current corpus inputs; "
             "remove it and re-run `screen-select` only if intentionally rebuilding the screen."
         )
-    if saved.get("version") != screen.SCREEN_VERSION or "seed" not in saved or not isinstance(saved.get("targets"), dict):
-        raise SystemExit(f"{path} is missing version, seed, or targets metadata.")
+    if (saved.get("version") != screen.SCREEN_VERSION
+            or saved.get("seed") != screen.DEFAULT_SEED
+            or saved.get("targets") != screen.DEFAULT_TARGETS):
+        raise SystemExit(
+            f"{path} version/seed/targets ({saved.get('version')}, {saved.get('seed')}, {saved.get('targets')}) "
+            f"do not match expected defaults ({screen.SCREEN_VERSION}, {screen.DEFAULT_SEED}, {screen.DEFAULT_TARGETS})."
+        )
     return saved
 
 
-def step_screen_select(ctx: Ctx) -> None:
-    """Explicitly build and freeze `corpus-v1/screen-v1.json` (run after maintainer approval)."""
+def step_screen_select(ctx: Ctx, *, apply: bool = False) -> None:
+    """Build and freeze `corpus-v1/screen-v1.json`. Dry-run unless `--apply` is passed (writes under corpus-v1)."""
     path = ctx.root / f"{screen.SCREEN_VERSION}.json"
     if path.exists():
         s = _load_screen(ctx)
-    else:
-        s = screen.build_screen(documents(ctx), load(ctx.root / "changes/confirmed.json"),
-                                load(ctx.root / "questions/confirmed.json"))
-        save(path, s)
+        c = s["counts"]
+        print(f"{s['version']} (already exists): {c['documents']} docs, {c['questions']} reflect Qs, "
+              f"{c['recall_questions']} recall Qs, {c['replay_questions']} replay Qs -> {path}")
+        return
+    s = screen.build_screen(documents(ctx), load(ctx.root / "changes/confirmed.json"),
+                            load(ctx.root / "questions/confirmed.json"))
     c = s["counts"]
+    if not apply:
+        print(f"[dry-run] would write {path}: {c['documents']} docs, {c['questions']} reflect Qs, "
+              f"{c['recall_questions']} recall Qs, {c['replay_questions']} replay Qs (pass --apply after approval)")
+        return
+    save(path, s)
     print(f"{s['version']}: {c['documents']} docs, {c['questions']} reflect Qs, "
           f"{c['recall_questions']} recall Qs, {c['replay_questions']} replay Qs -> {path}")
 
 
 def estimate_screen_usd(ctx: Ctx, mode: str, *, challenger: str = "", model: str = "") -> dict:
     """Rough token & USD estimate for a metered `screen-v1` run (DESIGN §11 / ADR 0003)."""
+    if mode not in ("reflect", "all"):
+        raise SystemExit(f"screen-estimate: --mode must be 'reflect' or 'all', got {mode!r}")
     sc = _load_screen(ctx)
     docs = documents(ctx)
     sdocs = {tuple(x) for x in sc["documents"]}
@@ -772,11 +786,11 @@ def estimate_screen_usd(ctx: Ctx, mode: str, *, challenger: str = "", model: str
     eff_model = model or conf_model or os.environ.get("BASELINE_MODEL", "gpt-6.1-sol")
     if mode == "reflect":
         n_q = len(sc["questions"])
-        # ~3 reflect LLM calls/question, ~8k input + ~1k output tokens per call
+        # Rough estimate: ~3 reflect LLM calls/question, ~8k input + ~1k output tokens per call
         in_tok, out_tok, calls = n_q * 3 * 8_000, n_q * 3 * 1_000, n_q * 3
     else:
         chars = sum(len(d["text"]) for d in docs if (d["bank"], d["id"]) in sdocs)
-        # Retain + consolidation (~2.5x doc tokens input, ~15% output) + replay_questions reflect
+        # Rough estimate: retain + consolidation (~2.5x doc tokens input, ~15% output) + replay_questions reflect
         n_q = len(sc["replay_questions"])
         in_tok = int(chars / 4 * 2.5) + n_q * 3 * 8_000
         out_tok = int(chars / 4 * 0.15) + n_q * 3 * 1_000
@@ -792,11 +806,17 @@ def estimate_screen_usd(ctx: Ctx, mode: str, *, challenger: str = "", model: str
 def step_screen_estimate(ctx: Ctx, mode: str, *, challenger: str = "", cap: float | None = None) -> None:
     est = estimate_screen_usd(ctx, mode, challenger=challenger)
     usd_str = est["price_status"] if est["usd"] is None else f"${est['usd']:.2f}"
-    print(f"screen-v1 ({mode}, {est['model']}): ~{est['calls']} calls, ~{est['input_tokens']:,} in / "
+    print(f"screen-v1 rough estimate ({mode}, {est['model']}): ~{est['calls']} calls, ~{est['input_tokens']:,} in / "
           f"~{est['output_tokens']:,} out tokens, est {usd_str}")
+    if est["usd"] is None:
+        raise SystemExit(
+            f"screen-estimate: cannot enforce cap without a price for {est['model']!r}; "
+            f"set INPUT_USD/OUTPUT_USD (and optional CACHED_USD) in challengers/{challenger or 'NAME'}.conf "
+            f"or add [models.\"{est['model']}\"] to $MEMDRIFT_HOME/prices.toml."
+        )
     if cap is None:
         raise SystemExit("screen-estimate: a maintainer-approved --cap USD (or SCREEN_PAID_CAP) is required for paid screen runs.")
-    if est["usd"] is not None and est["usd"] > cap:
+    if est["usd"] > cap:
         raise SystemExit(f"screen-estimate: estimated ${est['usd']:.2f} exceeds approved cap ${cap:.2f}")
 
 
@@ -1255,7 +1275,7 @@ def step_score(ctx: Ctx, name: str | None = None, *, screen_mode: bool = False,
 
 
 def unit_measures(ctx: Ctx, name: str | None = None, *, screen_mode: bool = False,
-                  allow_baseline_screen: bool = False) -> dict:
+                  allow_baseline_screen: bool = False, include_answer_outdated: bool = False) -> dict:
     """{(run, stage, measure): {unit: value}} from a configuration's labels."""
     base, sdir, runs = _source(ctx, name, screen_mode=screen_mode, allow_baseline_screen=allow_baseline_screen)
     _check_unmigrated_nugget_recall(sdir / "labels")
@@ -1299,7 +1319,10 @@ def unit_measures(ctx: Ctx, name: str | None = None, *, screen_mode: bool = Fals
         for f in (lab / run / "answer").glob("*.json"):
             a = load(f)["labels"]
             q = I["questions"].get(a["id"], {})
-            put(run, "answer", a["id"], measures.answer_measures(a, unanswerable=q.get("type") == "unanswerable"))
+            ms = measures.answer_measures(a, unanswerable=q.get("type") == "unanswerable")
+            if screen_mode or include_answer_outdated:  # Screen-only Reflect outdated-claim primary (DESIGN §1), keeping compare's Holm family unchanged.
+                ms = {**ms, "outdated_claims": float(a.get("outdated") == "yes")}
+            put(run, "answer", a["id"], ms)
         for f in (lab / run / "page").glob("*.json"):
             put(run, "page", f.stem, measures.page_measures(load(f)["labels"]))
     return per
@@ -1536,7 +1559,7 @@ def step_screen_check(ctx: Ctx, name: str) -> None:
             )
         base = unit_measures(ctx, None, screen_mode=True, allow_baseline_screen=True)
     else:
-        base = unit_measures(ctx)
+        base = unit_measures(ctx, include_answer_outdated=True)
     failed_answers, failed_recall = 0, 0
     for run in runs:
         for f in (chal_root / run).glob("reflect-*.json"):
@@ -1732,7 +1755,7 @@ def main(argv=None) -> None:
                          config_hash=a.recall_config_hash, screen_mode=a.screen,
                          allow_baseline_screen=a.allow_baseline_screen)
     elif s == "screen-select":
-        step_screen_select(ctx)
+        step_screen_select(ctx, apply=a.apply)
     elif s == "screen-estimate":
         step_screen_estimate(ctx, a.mode, challenger=a.challenger, cap=a.cap)
     elif s == "screen-check":

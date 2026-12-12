@@ -74,6 +74,8 @@ def paired_permutation(diffs: Sequence[float], n_perm: int = 100_000, seed: int 
     - `alternative="less"`: shifts `diffs + margin` and tests H1: mean(diffs) < -margin.
     Exact `2^n` enumeration up to 20 non-zero pairs; Monte Carlo above that (with +1 correction).
     """
+    if alternative not in ("two-sided", "less"):
+        raise ValueError(f"unsupported alternative {alternative!r}; expected 'two-sided' or 'less'")
     d = np.asarray(diffs, dtype=float) + margin
     d = d[d != 0]
     n = len(d)

@@ -3,7 +3,8 @@
 import json
 import pytest
 
-from memdrift.build import _load_screen, _source, step_screen_select
+from memdrift.build import _load_screen, _source, step_screen_estimate, step_screen_select
+from memdrift.measures import answer_measures
 from memdrift.screen import SCREEN_VERSION, build_screen, evaluate_screen, select_documents, select_questions
 
 
@@ -150,10 +151,22 @@ def test_screen_without_challenger_is_refused_and_input_hash_mismatch_is_caught(
     with pytest.raises(SystemExit, match="screen-select"):
         _load_screen(FakeCtx())
 
-    # Explicit step_screen_select creates screen-v1.json; subsequent _load_screen validates input_hashes.
-    step_screen_select(FakeCtx())
+    # Explicit step_screen_select dry-run does not write; --apply creates screen-v1.json; _load_screen validates hashes & seed/targets.
+    step_screen_select(FakeCtx(), apply=False)
+    assert not (FakeCtx.root / f"{SCREEN_VERSION}.json").exists()
+    step_screen_select(FakeCtx(), apply=True)
     s = _load_screen(FakeCtx())
     assert s["input_hashes"]
+
+    # Unpriced baseline and unpriced challenger are BOTH refused by step_screen_estimate (never skipped when usd is None).
+    with pytest.raises(SystemExit, match="cannot enforce cap without a price"):
+        step_screen_estimate(FakeCtx(), "all", cap=0.0)
+    chal_dir = tmp_path / "challengers" / "unpriced-chal"
+    chal_dir.mkdir(parents=True)
+    (chal_dir / "challenger.conf").write_text("MODE=reflect\nMODEL=minimax/minimax-m4\nPROVIDER=openrouter\n")
+    with pytest.raises(SystemExit, match="cannot enforce cap without a price"):
+        step_screen_estimate(FakeCtx(), "reflect", challenger="unpriced-chal", cap=0.01)
+
     # Mutating questions invalidates the pinned screen-v1.json!
     (FakeCtx.root / "questions/confirmed.json").write_text(json.dumps([
         {"id": "q1", "bank": "b", "type": "gold", "supporting_documents": ["d1"]},
@@ -161,3 +174,15 @@ def test_screen_without_challenger_is_refused_and_input_hash_mismatch_is_caught(
     ]))
     with pytest.raises(SystemExit, match="input hashes do not match"):
         _load_screen(FakeCtx())
+
+
+def test_screen_includes_reflect_outdated_claims_without_changing_compare_family():
+    # compare's answer_measures does NOT include outdated_claims (preserving main's Holm family).
+    am = answer_measures({"grade": "correct", "outdated": "yes", "nuggets": {}, "claims": []})
+    assert "outdated_claims" not in am
+    # Screen's evaluate_screen DOES include answer.outdated_claims (lower is better, 0.02 margin).
+    n = 40
+    base = {("run2", "answer", "outdated_claims"): {f"q{i}": 0.0 for i in range(n)}}
+    chal = {("run2", "answer", "outdated_claims"): {f"q{i}": 0.20 for i in range(n)}}
+    res = evaluate_screen(base, chal)
+    assert res["decision"] == "reject" and res["measures"]["answer.outdated_claims"]["rejected"] is True

@@ -160,8 +160,9 @@ PY
 else
   [ ${#RUNS[@]} -gt 0 ] || RUNS=(run1)
   if [ "${SCREEN:-0}" = 1 ]; then
-    if [ ! -d "$D/score/baseline-v1/screen-v1/${RUNS[0]}" ]; then
-      echo "MODE=all SCREEN=1 requires a subset baseline under $D/score/baseline-v1/screen-v1/${RUNS[0]} before running paid replay."
+    if [ ! -d "$D/score/baseline-v1/screen-v1/${RUNS[0]}" ] \
+       || ! compgen -G "$D/score/score-v1/screen-v1/*/labels/claude/${RUNS[0]}/facts/*.json" >/dev/null; then
+      echo "MODE=all SCREEN=1 requires a scored subset baseline under $D/score/baseline-v1/screen-v1/${RUNS[0]} (and score-v1/screen-v1/) before running paid replay."
       echo "Creating it is a paid run; run after maintainer approval with --screen --allow-baseline-screen --cap <usd>."
       exit 1
     fi
