@@ -20,6 +20,8 @@
 #   INPUT_USD=...      optional per-1M-token input price override for compare.md USD accounting
 #   CACHED_USD=...     optional per-1M-token cached input price override (defaults to INPUT_USD)
 #   OUTPUT_USD=...     optional per-1M-token output price override
+#   SCREEN=1           run screen-v1 first and stop early if rejected before full-corpus evaluation (ADR 0003)
+#   SCREEN_PAID_CAP=.. required user-approved USD cap for metered SCREEN=1 LLM runs (MODE=reflect|all, non-codex)
 #   BASE=run2          reflect/recall mode: which baseline run's banks/snapshots to use
 # Steps (each resumes when rerun): copy or create the challenger's own database volume
 # (hindsight-chal-NAME[-RUN]-db; baseline volumes are only read), start the bench on it, run the
@@ -51,6 +53,14 @@ else
 fi
 OUT=$D/score/challengers/$NAME
 mkdir -p "$OUT"; cp "$CONF" "$OUT/challenger.conf"
+if [ "$MODE" != recall ] && [ "${SCREEN:-0}" = 1 ] && [ "$PROVIDER" != openai-codex ]; then
+  if [ -z "${SCREEN_PAID_CAP:-}" ]; then
+    echo "$CONF: SCREEN=1 on metered provider ($PROVIDER) is a paid step."
+    (cd "$HERE" && uv run python -u -m memdrift.build screen-estimate --mode "$MODE" --challenger "$NAME") || true
+    exit 2
+  fi
+  (cd "$HERE" && uv run python -u -m memdrift.build screen-estimate --mode "$MODE" --challenger "$NAME" --cap "$SCREEN_PAID_CAP")
+fi
 case "$MODE" in
   reflect) ROLES="REFLECT"; UPROLE=REFLECT; WORKER=false ;;
   recall) ROLES=""; UPROLE=RECALL; WORKER=false ;;
@@ -109,6 +119,11 @@ if missing:
 PY
   CFG_HASH=$(printf '%s\n%s\n%s\n' "$RECALL_BUDGET" "$RECALL_MAX_TOKENS" "$BENCH_ENV" | sha256sum | cut -c1-8)
   start "hindsight-chal-$NAME-recall-$CFG_HASH-db"
+  if [ "${SCREEN:-0}" = 1 ]; then
+    uv run python -u -m memdrift.build recall-only --challenger "$NAME" --base "$BASE" \
+      --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS" --recall-config-hash "$CFG_HASH" --screen
+    uv run python -u -m memdrift.build screen-check --challenger "$NAME"
+  fi
   uv run python -u -m memdrift.build recall-only --challenger "$NAME" --base "$BASE" \
     --recall-budget "$RECALL_BUDGET" --recall-max-tokens "$RECALL_MAX_TOKENS" --recall-config-hash "$CFG_HASH"
   uv run python -u -m memdrift.build compare --challenger "$NAME"
@@ -123,9 +138,52 @@ if [ "$MODE" = reflect ]; then
     docker run --rm -v "hindsight-v1-$BASE-db":/from:ro -v "$VOL":/to alpine sh -c 'cp -a /from/. /to/'
   fi
   start "$VOL"
+  if [ "${SCREEN:-0}" = 1 ]; then
+    uv run python -u -m memdrift.build reflect-only --challenger "$NAME" --base "$BASE" --screen
+    serrs=$(python3 - "$OUT/screen-v1" <<'PY'
+import json, sys
+from pathlib import Path
+e = sum(bool(a.get("error") or not (a.get("answer") or "").strip())
+        for f in Path(sys.argv[1]).glob("run*/reflect-*.json")
+        for a in json.loads(f.read_text()).get("answers", []))
+print(e)
+PY
+    )
+    if [ "$serrs" != 0 ] && [ "${ALLOW_FAILED:-0}" != 1 ]; then
+      echo "screen-v1 failed_answer_gate: $serrs failed/empty answer(s) — rejecting before scoring (set ALLOW_FAILED=1 to override)"
+      exit 3
+    fi
+    uv run python -u -m memdrift.build score --challenger "$NAME" --screen
+    uv run python -u -m memdrift.build screen-check --challenger "$NAME"
+  fi
   uv run python -u -m memdrift.build reflect-only --challenger "$NAME" --base "$BASE"
 else
   [ ${#RUNS[@]} -gt 0 ] || RUNS=(run1)
+  if [ "${SCREEN:-0}" = 1 ]; then
+    if [ ! -d "$D/score/baseline-v1/screen-v1/${RUNS[0]}" ] \
+       || ! compgen -G "$D/score/score-v1/screen-v1/*/labels/claude/${RUNS[0]}/facts/*.json" >/dev/null; then
+      echo "MODE=all SCREEN=1 requires a scored subset baseline under $D/score/baseline-v1/screen-v1/${RUNS[0]} (and score-v1/screen-v1/) before running paid replay."
+      echo "Creating it is a paid run; run after maintainer approval with --screen --allow-baseline-screen --cap <usd>."
+      exit 1
+    fi
+    start "hindsight-chal-$NAME-screen-v1-db"
+    uv run python -u -m memdrift.build replay --challenger "$NAME" --run "${RUNS[0]}" --screen
+    serrs=$(python3 - "$OUT/screen-v1" <<'PY'
+import json, sys
+from pathlib import Path
+e = sum(bool(a.get("error") or not (a.get("answer") or "").strip())
+        for f in Path(sys.argv[1]).glob("run*/reflect-*.json")
+        for a in json.loads(f.read_text()).get("answers", []))
+print(e)
+PY
+    )
+    if [ "$serrs" != 0 ] && [ "${ALLOW_FAILED:-0}" != 1 ]; then
+      echo "screen-v1 failed_answer_gate: $serrs failed/empty answer(s) — rejecting before scoring (set ALLOW_FAILED=1 to override)"
+      exit 3
+    fi
+    uv run python -u -m memdrift.build score --challenger "$NAME" --screen
+    uv run python -u -m memdrift.build screen-check --challenger "$NAME"
+  fi
   for RUN in "${RUNS[@]}"; do
     start "hindsight-chal-$NAME-$RUN-db"
     uv run python -u -m memdrift.build replay --challenger "$NAME" --run "$RUN"

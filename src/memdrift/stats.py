@@ -66,16 +66,33 @@ def sign_power(n_decisive: int, q: float, alpha: float = 0.05) -> float:
 # Paired continuous differences
 
 
-def paired_permutation(diffs: Sequence[float], n_perm: int = 100_000, seed: int = 0) -> float:
-    """Two-sided sign-flip permutation test that the mean paired difference is 0.
+def paired_permutation(diffs: Sequence[float], n_perm: int = 100_000, seed: int = 0, *,
+                       alternative: str = "two-sided", margin: float = 0.0) -> float:
+    """Sign-flip permutation test for paired differences.
 
-    Exact enumeration up to 20 pairs; Monte Carlo above that (with the +1 correction, so p > 0).
+    - `alternative="two-sided"`: tests H0: mean(diffs) == 0 (with `margin=0.0`).
+    - `alternative="less"`: shifts `diffs + margin` and tests H1: mean(diffs) < -margin.
+    Exact `2^n` enumeration up to 20 non-zero pairs; Monte Carlo above that (with +1 correction).
     """
-    d = np.asarray(diffs, dtype=float)
+    if alternative not in ("two-sided", "less"):
+        raise ValueError(f"unsupported alternative {alternative!r}; expected 'two-sided' or 'less'")
+    d = np.asarray(diffs, dtype=float) + margin
     d = d[d != 0]
     n = len(d)
     if n == 0:
         return 1.0
+    if alternative == "less":
+        observed = float(d.sum())
+        if observed >= 0.0:
+            return 1.0
+        if n <= 20:
+            signs = np.array(list(itertools.product((1, -1), repeat=n)))
+            sums = signs @ d
+            return float(np.mean(sums <= observed + 1e-12))
+        rng = np.random.default_rng(seed)
+        signs = rng.choice((1.0, -1.0), size=(n_perm, n))
+        sums = signs @ d
+        return float((np.sum(sums <= observed + 1e-12) + 1) / (n_perm + 1))
     observed = abs(d.sum())
     if n <= 20:
         signs = np.array(list(itertools.product((1, -1), repeat=n)))

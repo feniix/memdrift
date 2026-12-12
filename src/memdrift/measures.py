@@ -120,11 +120,27 @@ def noise_floor(run1: dict, run2: dict) -> dict:
 
 
 LOWER_IS_BETTER = {"facts.hallucination", "facts.missed_change", "facts.untimed_state", "observations.outdated_claims",
-                   "observations.wrong_merge", "answer.not_attempted", "page.contradicted", "page.outdated_claims"}
+                   "observations.wrong_merge", "answer.not_attempted",
+                   "page.contradicted", "page.outdated_claims"}
 COUNTS = {"facts.facts", "observations.observations", "page.claims",
           "recall.documents_returned", "recall.obs_documents_returned"}  # reported, never judged better or worse
-# Non-inferiority margins for Recall stage primary measures (ADR 0002 / DESIGN 2026-12-10 §1).
-PRIMARY_MARGINS = {"recall.ndcg_at_10": 0.03, "recall.recall_at_10": 0.05}
+# Single source of truth for primary non-inferiority margins across all five stages (DESIGN.md §1 + ADR 0002).
+# Note: knowledge-page primaries are excluded from screen-v1 early stopping (pages are only scored on full-corpus runs).
+ALL_PRIMARY_MARGINS: dict[str, float] = {
+    "facts.vital_recall": 0.05,
+    "facts.precision": 0.02,
+    "observations.outdated_claims": 0.02,
+    "nugget_recall.nugget_recall": 0.05,
+    "page.outdated_claims": 0.02,
+    "page.parts_covered": 0.05,
+    "answer.strict": 0.05,
+    "answer.nugget_recall": 0.05,
+    "recall.ndcg_at_10": 0.03,
+    "recall.recall_at_10": 0.05,
+}
+# Recall primary margins evaluated in compare.md via clustered non_inferior (ADR 0002).
+PRIMARY_MARGINS = {"recall.ndcg_at_10": ALL_PRIMARY_MARGINS["recall.ndcg_at_10"],
+                   "recall.recall_at_10": ALL_PRIMARY_MARGINS["recall.recall_at_10"]}
 # Secondary and diagnostic IR measures are reported alongside primaries without entering the Holm family.
 SECONDARY = {
     "recall.map_at_10", "recall.mrr", "recall.hit_at_10", "recall.r_precision",
