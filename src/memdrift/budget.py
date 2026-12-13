@@ -65,15 +65,20 @@ def load_prices(home: Path | None = None) -> dict[str, dict[str, float]]:
         print(f"warning: ignoring invalid {path}: {e}", file=sys.stderr)
         return table
     for model, entry in (raw.get("models") or {}).items():
-        if isinstance(entry, dict) and "in" in entry:
-            try:
-                p = {"in": float(entry["in"]), "out": float(entry.get("out", 0.0))}
-                if "cached" in entry:
-                    p["cached"] = float(entry["cached"])
-            except (TypeError, ValueError) as e:
-                print(f"warning: ignoring invalid price for {model!r} in {path}: {e}", file=sys.stderr)
-                continue
-            table[model] = p
+        if not isinstance(entry, dict) or "in" not in entry:
+            continue
+        is_jev = "jev" in model.lower()
+        if "out" not in entry and not is_jev:
+            print(f"warning: ignoring {model!r} in {path}: 'out' price is required for non-Jev models", file=sys.stderr)
+            continue
+        try:
+            p = {"in": float(entry["in"]), "out": float(entry.get("out", 0.0) if is_jev else entry["out"])}
+            if "cached" in entry:
+                p["cached"] = float(entry["cached"])
+        except (TypeError, ValueError) as e:
+            print(f"warning: ignoring invalid price for {model!r} in {path}: {e}", file=sys.stderr)
+            continue
+        table[model] = p
     return table
 
 

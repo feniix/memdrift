@@ -255,3 +255,25 @@ def test_jev_judge_never_auto_falls_back_to_openrouter_and_enforces_cap(tmp_path
     tight = Ledger(tmp_path / "tight.jsonl", cap_usd=0.0, on_cap=lambda s, c: None)
     with pytest.raises(BudgetStop):
         JevJudge(Cache(tmp_path / "c2"), tight, post=post, sleep=lambda s: None).classify({"x": 3}, {"ok": {"type": "noul"}}, "v3")
+
+
+def test_jev_judge_validates_nested_answers_and_does_not_cache_malformed_replies(tmp_path, monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-key")
+    cache = Cache(tmp_path / "cache")
+    ledger = Ledger(tmp_path / "ledger.jsonl", cap_usd=0.50, on_cap=lambda s, c: None)
+    bad_replies = iter([
+        {"model": "jev-latest", "answers": {"ok": {"type": "noul", "noul": 1.5}}, "usage": {"input_tokens": 10}},
+        {"model": "jev-latest", "answers": {"ok": {"type": "choice", "choice": "bogus", "confidence": 0.9}}, "usage": {"input_tokens": 10}},
+    ])
+
+    def bad_post(url, body, headers, timeout):
+        return next(bad_replies)
+
+    j1 = JevJudge(cache, ledger, tries=1, post=bad_post, sleep=lambda s: None)
+    with pytest.raises(JudgeError, match="invalid noul"):
+        j1.classify({"x": 1}, {"ok": {"type": "noul"}}, "v3")
+    assert cache.get(j1.key({"x": 1}, {"ok": {"type": "noul"}}, "v3")) is None  # malformed reply never cached
+
+    with pytest.raises(JudgeError, match="invalid choice"):
+        j1.classify({"x": 2}, {"ok": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}, "v3")
+    assert cache.get(j1.key({"x": 2}, {"ok": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}, "v3")) is None

@@ -1143,18 +1143,19 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
     jev, claude = ctx.jev(), ctx.claude()
     nug = {n["id"]: n for r in I["refs"].values() for n in r["nuggets"]}
 
-    def run_item(rel_key: str, item_id: str, fn) -> dict:
+    def run_item(rel_key: str, item_id: str, fp: str, fn) -> dict:
         path = ldir / f"{rel_key}.json"
         if path.exists():
             rec = load(path)
-            if not rec.get("missing"):
+            if not rec.get("missing") and rec.get("fingerprint") == fp:
                 return rec
         try:
             got = fn()
             got["id"] = item_id
+            got["fingerprint"] = fp
         except JudgeError as e:
             print(f"  failed {rel_key}: {e}", flush=True)
-            got = {"id": item_id, "missing": True, "error": str(e)}
+            got = {"id": item_id, "missing": True, "error": str(e), "fingerprint": fp}
         save(path, got)
         return got
 
@@ -1180,8 +1181,9 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
             mission = "\n".join(x for x in (m[0], m[2]) if x)
             for fact in r_snaps[bank]["documents"].get(did, []):
                 fid = f"{run}|{fact['id']}"
+                fp = cascade.item_fingerprint(thresholds, {"fact": fact, "mission": mission})
                 v3_facts.append(run_item(
-                    f"{run}/facts/{safe(fact['id'])}", fid,
+                    f"{run}/facts/{safe(fact['id'])}", fid, fp,
                     lambda f_=fact, mi=mission, lbl=f"{run}/facts/{fact['id']}": cascade.label_fact_small_state(
                         f_, mi, jev, lambda ff, _s, _i: cascade.claude_escalate_fact(ff, mi, claude, label=lbl),
                         thresholds=thresholds, label=lbl,
@@ -1191,8 +1193,9 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
             chg = pilot.changes_for(I["histories"], bank, {x for o in obs_list for x in o["documents"]} | {did})
             for obs in obs_list:
                 oid = f"{run}|{obs['id']}"
+                fp = cascade.item_fingerprint(thresholds, {"obs": obs["text"], "changes": chg})
                 v3_obs.append(run_item(
-                    f"{run}/observations/{safe(obs['id'])}", oid,
+                    f"{run}/observations/{safe(obs['id'])}", oid, fp,
                     lambda o_=obs, ch=chg, lbl=f"{run}/observations/{obs['id']}": cascade.label_observation_outdated(
                         o_, ch, jev, lambda oo: cascade.claude_escalate_observation_outdated(oo, ch, claude, label=lbl),
                         thresholds=thresholds, label=lbl,
@@ -1208,8 +1211,10 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
             old = [nug[x] for x in q.get("outdated", []) if x in nug]
             aid = f"{run}/answer/{qid}"
             v2_answers.append({**a_v2, "id": aid})
+            fp = cascade.item_fingerprint(thresholds, {"q": q["question"], "ans": ans_row.get("answer") or "",
+                                                       "nuggets": [n["id"] for n in ns], "outdated": [n["id"] for n in old]})
             v3_answers.append(run_item(
-                f"{run}/answer/{safe(qid)}", aid,
+                f"{run}/answer/{safe(qid)}", aid, fp,
                 lambda q_=q, ans=ans_row.get("answer") or "", ns_=ns, old_=old, lbl=aid: cascade.label_answer_small_state(
                     q_, ans, ns_, old_, jev,
                     lambda qq, aa, _g, _o: cascade.claude_escalate_answer(qq, aa, ns_, old_, claude, label=lbl),
@@ -1223,27 +1228,17 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
         "answer": cascade.pilot_agreement(v2_answers, v3_answers, ["grade", "outdated"]),
     }
 
-    def _ppi(v2_list, v3_list, field, positive):
-        v2_map = {x["id"]: float(x.get(field) == positive) for x in v2_list if not x.get("missing")}
-        v3_valid = [x for x in v3_list if not x.get("missing")]
-        paired = [(v2_map[x["id"]], float(x.get(field) == positive)) for x in v3_valid if x["id"] in v2_map]
-        if len(paired) < 2:
-            return None
-        return cascade.ppi_calibrate(
-            [g for g, _ in paired], [s for _, s in paired], [float(x.get(field) == positive) for x in v3_valid]
-        )
-
-    ppi = {k: v for k, v in {
-        "facts.standalone": _ppi(v2_facts, v3_facts, "standalone", "yes"),
-        "facts.in_mission": _ppi(v2_facts, v3_facts, "in_mission", "yes"),
-        "observations.outdated": _ppi(v2_obs, v3_obs, "outdated", "yes"),
-        "answer.grade_correct": _ppi(v2_answers, v3_answers, "grade", "correct"),
-        "answer.outdated": _ppi(v2_answers, v3_answers, "outdated", "yes"),
-    }.items() if v is not None}
+    ppi = {
+        "facts.standalone": _pilot_ppi(v2_facts, v3_facts, "standalone", "yes"),
+        "facts.in_mission": _pilot_ppi(v2_facts, v3_facts, "in_mission", "yes"),
+        "observations.outdated": _pilot_ppi(v2_obs, v3_obs, "outdated", "yes"),
+        "answer.grade_correct": _pilot_ppi(v2_answers, v3_answers, "grade", "correct"),
+        "answer.outdated": _pilot_ppi(v2_answers, v3_answers, "outdated", "yes"),
+    }
 
     save(out / "agreement.json", {
         "rubric": cascade.rubric_hash_v3(), "against": labels.rubric_hash(),
-        "thresholds": thresholds, "agreement": agr, "ppi": ppi,
+        "thresholds": cascade.effective_thresholds(thresholds), "agreement": agr, "ppi": ppi,
     })
     lines = [f"# Pilot v3 agreement: {cascade.rubric_hash_v3()} vs {labels.rubric_hash()}", ""]
     for st, fs in agr.items():
@@ -1257,10 +1252,26 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
     if ppi:
         lines += ["", "## PPI-calibrated estimates", ""]
         for k, r in ppi.items():
-            lines.append(f"- {k}: PPI {r['ppi_mean']:.3f} [{r['lo']:.3f}, {r['hi']:.3f}] (raw surrogate {r['raw_surrogate_mean']:.3f}, n_gold={r['n_gold']})")
+            if r.get("status") == "unavailable":
+                lines.append(f"- {k}: unavailable ({r['reason']}; n_gold={r['n_gold']}, n_unlabelled={r['n_unlabelled']})")
+            else:
+                lines.append(f"- {k}: PPI {r['ppi_mean']:.3f} [{r['lo']:.3f}, {r['hi']:.3f}] (raw surrogate {r['raw_surrogate_mean']:.3f}, n_gold={r['n_gold']}, n_unlabelled={r['n_all']})")
     write_atomic(out / "agreement.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
     print(ctx.ledger.summary())
+
+
+def _pilot_ppi(v2_list: list[dict], v3_list: list[dict], field: str, positive: str) -> dict:
+    """Compute PPI using strictly DISJOINT gold (paired with v2) and unlabelled (v3-only) sets.
+    Reports unavailable when fewer than 2 paired or 2 disjoint unlabelled items exist."""
+    v2_map = {x["id"]: float(x.get(field) == positive) for x in v2_list if not x.get("missing")}
+    v3_valid = [x for x in v3_list if not x.get("missing")]
+    paired = [(v2_map[x["id"]], float(x.get(field) == positive)) for x in v3_valid if x["id"] in v2_map]
+    unlabelled = [float(x.get(field) == positive) for x in v3_valid if x["id"] not in v2_map]
+    if len(paired) < 2 or len(unlabelled) < 2:
+        return {"status": "unavailable", "reason": "insufficient disjoint unlabelled items",
+                "n_gold": len(paired), "n_unlabelled": len(unlabelled)}
+    return {"status": "ok", **cascade.ppi_calibrate([g for g, _ in paired], [s for _, s in paired], unlabelled)}
 
 
 SPOT_LABELS = [("facts", "support", 5), ("facts", "missed_change", 3), ("facts", "in_mission", 3), ("facts", "matches", 4),

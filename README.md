@@ -20,8 +20,9 @@ state, misses a change, or merges two states into one.
 2. **Baseline.** It replays the corpus in date order into a throwaway Hindsight container, twice,
    and archives `retain`, `consolidation`, `refresh`, and `reflect` outputs plus `/llm-requests`
    trace summaries (`recall` runs zero-LLM against the archived consolidated snapshots).
-3. **Scoring.** An LLM judge (or the versioned `stage-labels-v3` 3-tier `Code → Jev → ClaudeJudge`
-   cascade, PPI-calibrated) labels every unit with a frozen rubric, while `recall` is scored
+3. **Scoring.** An LLM judge labels every unit with the frozen `stage-labels-v2` rubric (the
+   versioned `stage-labels-v3` 3-tier `Code → Jev → ClaudeJudge` cascade is currently **pilot-only**
+   via `pilot-v3`, pending an approved pilot before wiring into `score`), while `recall` is scored
    deterministically with `pytrec_eval`-aligned IR metrics. Two baseline runs give the **noise
    floor**, the smallest difference the benchmark can detect.
 4. **Challengers.** A challenger is one config file. `challenge.sh NAME` runs it against the

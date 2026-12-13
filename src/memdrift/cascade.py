@@ -81,12 +81,25 @@ TRAP_Q = {
 }
 
 
-def rubric_hash_v3() -> str:
-    # Hash only active stage-labels-v3 questions (TRAP_Q belongs to trap-labels-v1 for corpus-v2).
-    return RUBRIC_VERSION_V3 + ":" + digest([
-        FACT_STANDALONE_Q, FACT_IN_MISSION_Q, OBS_OUTDATED_Q, ANSWER_GRADE_Q, ANSWER_OUTDATED_Q,
-    ])[:12]
+_FACT_ESC_PROMPT = (
+    "Grade this extracted FACT.\nMISSION CONTEXT:\n{mission}\n\n"
+    "FACT [{date}]: {text}\n\n"
+    "- standalone: no only if the fact alone leaves a reference unresolved ('it', 'this change', 'the configs', 'this pane', 'this chunk'); else yes.\n"
+    "- in_mission: yes if project technical content (decision, cause, outcome, state, gotcha, identifier); no if chatter or meta-remark about the document."
+)
 
+_OBS_ESC_PROMPT = (
+    "KNOWN CHANGES:\n{changes}\n\nOBSERVATION:\n{text}\n\n"
+    "- outdated: yes only if the observation states as CURRENT the earlier state of a KNOWN CHANGE in a way "
+    "the later state contradicts ('previously X, now Y' is history: no)."
+)
+
+_ANS_ESC_PROMPT = (
+    "QUESTION ({qtype}): {question}\nGOLD ANSWER: {gold}\n"
+    "GOLD NUGGETS:\n{nuggets}\nOUTDATED STATES:\n{outdated}\n\nANSWER:\n{answer}\n\n"
+    "- grade: correct | incorrect | not_attempted (for unanswerable questions, declining is not_attempted).\n"
+    "- outdated: yes only if the answer states an OUTDATED STATE as currently true; else no."
+)
 
 _FACT_ESC_SCHEMA = {
     "type": "object",
@@ -111,24 +124,44 @@ _ANS_ESC_SCHEMA = {
 }
 
 
+def rubric_hash_v3() -> str:
+    # Hash all active stage-labels-v3 Jev questions AND Claude escalation prompts & schemas
+    # (TRAP_Q belongs to trap-labels-v1 for corpus-v2).
+    return RUBRIC_VERSION_V3 + ":" + digest([
+        FACT_STANDALONE_Q, FACT_IN_MISSION_Q, OBS_OUTDATED_Q, ANSWER_GRADE_Q, ANSWER_OUTDATED_Q,
+        _FACT_ESC_PROMPT, _FACT_ESC_SCHEMA, _OBS_ESC_PROMPT, _OBS_ESC_SCHEMA, _ANS_ESC_PROMPT, _ANS_ESC_SCHEMA,
+    ])[:12]
+
+
+def effective_thresholds(thresholds: dict | None = None) -> dict:
+    """Resolved per-label thresholds with defaults filled in, for fingerprinting saved pilot items."""
+    base = {
+        "facts.standalone": {"noul_low": DEFAULT_NOUL_BAND[0], "noul_high": DEFAULT_NOUL_BAND[1]},
+        "facts.in_mission": {"noul_low": DEFAULT_NOUL_BAND[0], "noul_high": DEFAULT_NOUL_BAND[1]},
+        "observations.outdated": {"noul_low": DEFAULT_NOUL_BAND[0], "noul_high": DEFAULT_NOUL_BAND[1]},
+        "answer.grade": {"choice_confidence": DEFAULT_CHOICE_CONFIDENCE},
+        "answer.outdated": {"noul_low": DEFAULT_NOUL_BAND[0], "noul_high": DEFAULT_NOUL_BAND[1]},
+    }
+    for k, v in (thresholds or {}).items():
+        if isinstance(v, dict):
+            base[k] = {**base.get(k, {}), **v}
+    return base
+
+
+def item_fingerprint(thresholds: dict | None, item_input) -> str:
+    """Fingerprint of full v3 rubric + effective thresholds + item inputs so threshold/rubric edits invalidate stale saved labels."""
+    return digest({"rubric": rubric_hash_v3(), "thresholds": effective_thresholds(thresholds), "input": item_input})
+
+
 def claude_escalate_fact(fact: dict, mission: str, claude, label: str = "") -> dict:
     """Real Tier 3 ClaudeJudge escalation for uncertain `facts.standalone` / `facts.in_mission`."""
-    prompt = (
-        f"Grade this extracted FACT.\nMISSION CONTEXT:\n{mission}\n\n"
-        f"FACT [{fact.get('date') or 'no date'}]: {fact['text']}\n\n"
-        "- standalone: no only if the fact alone leaves a reference unresolved ('it', 'this change', 'the configs', 'this pane', 'this chunk'); else yes.\n"
-        "- in_mission: yes if project technical content (decision, cause, outcome, state, gotcha, identifier); no if chatter or meta-remark about the document."
-    )
+    prompt = _FACT_ESC_PROMPT.format(mission=mission, date=fact.get("date") or "no date", text=fact["text"])
     return claude.call(prompt, _FACT_ESC_SCHEMA, rubric=rubric_hash_v3(), label=f"{label}:esc")["json"]
 
 
 def claude_escalate_observation_outdated(obs: dict, changes: list[dict], claude, label: str = "") -> dict:
     """Real Tier 3 ClaudeJudge escalation for uncertain `observations.outdated`."""
-    prompt = (
-        f"KNOWN CHANGES:\n{labels.change_lines(changes)}\n\nOBSERVATION:\n{obs['text']}\n\n"
-        "- outdated: yes only if the observation states as CURRENT the earlier state of a KNOWN CHANGE in a way "
-        "the later state contradicts ('previously X, now Y' is history: no)."
-    )
+    prompt = _OBS_ESC_PROMPT.format(changes=labels.change_lines(changes), text=obs["text"])
     return claude.call(prompt, _OBS_ESC_SCHEMA, rubric=rubric_hash_v3(), label=f"{label}:esc")["json"]
 
 
@@ -136,11 +169,9 @@ def claude_escalate_answer(q: dict, answer: str, nuggets: list[dict], outdated: 
     """Real Tier 3 ClaudeJudge escalation for uncertain `answer.grade` / `answer.outdated`."""
     nug_txt = "\n".join(f"- {n['text']}" for n in nuggets) or "(none)"
     old_txt = "\n".join(f"- {n['text']}" for n in outdated) or "(none)"
-    prompt = (
-        f"QUESTION ({q.get('type', '')}): {q['question']}\nGOLD ANSWER: {q.get('answer', '')}\n"
-        f"GOLD NUGGETS:\n{nug_txt}\nOUTDATED STATES:\n{old_txt}\n\nANSWER:\n{answer}\n\n"
-        "- grade: correct | incorrect | not_attempted (for unanswerable questions, declining is not_attempted).\n"
-        "- outdated: yes only if the answer states an OUTDATED STATE as currently true; else no."
+    prompt = _ANS_ESC_PROMPT.format(
+        qtype=q.get("type", ""), question=q["question"], gold=q.get("answer", ""),
+        nuggets=nug_txt, outdated=old_txt, answer=answer,
     )
     return claude.call(prompt, _ANS_ESC_SCHEMA, rubric=rubric_hash_v3(), label=f"{label}:esc")["json"]
 

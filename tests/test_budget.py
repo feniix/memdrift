@@ -45,10 +45,16 @@ def test_trace_cost_usd_override_requires_model_and_unlisted_returns_unset():
     assert ok["price_status"] == "priced" and abs(ok["usd"] - 1.0) < 1e-6
 
 
-def test_load_prices_reads_optional_prices_toml(tmp_path):
-    (tmp_path / "prices.toml").write_text('[models."gpt-6.1-sol"]\nin = 2.50\ncached = 0.25\nout = 10.00\n')
+def test_load_prices_reads_optional_prices_toml_and_limits_input_only_to_jev(tmp_path):
+    (tmp_path / "prices.toml").write_text(
+        '[models."gpt-6.1-sol"]\nin = 2.50\ncached = 0.25\nout = 10.00\n'
+        '[models."jev-latest"]\nin = 0.05\n'
+        '[models."ordinary-missing-out"]\nin = 1.00\n'
+    )
     table = load_prices(tmp_path)
     assert table["gpt-6.1-sol"] == {"in": 2.50, "cached": 0.25, "out": 10.00}
+    assert table["jev-latest"] == {"in": 0.05, "out": 0.0}
+    assert "ordinary-missing-out" not in table  # non-Jev models require `out`
     assert "gemini-4-neon" in table
 
 

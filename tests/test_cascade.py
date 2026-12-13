@@ -168,6 +168,28 @@ def test_pilot_v3_estimate_is_read_only_and_judge_error_marks_item_missing(tmp_p
     step_pilot_v3(ctx)
     agr = json.loads((tmp_path / "pilot-v1" / "stage-labels-v3" / "agreement.json").read_text())
     assert agr["agreement"]["facts"]["standalone"]["n"] == 2  # d1#1 across run1 + run2 succeeded
-    assert "ppi" in agr and "facts.standalone" in agr["ppi"]
+    # Fully paired pilot has 0 disjoint unlabelled items -> PPI reports unavailable rather than collapsing to v2 mean!
+    assert agr["ppi"]["facts.standalone"]["status"] == "unavailable"
     missing_file = tmp_path / "pilot-v1" / "stage-labels-v3" / "labels" / "run1" / "facts" / "d1_0.json"
     assert json.loads(missing_file.read_text())["missing"] is True
+
+    # Running a second pilot with tighter thresholds invalidates saved fingerprints and re-evaluates!
+    tpath = tmp_path / "tight-thresholds.json"
+    tpath.write_text(json.dumps({"facts.standalone": {"noul_low": 0.01, "noul_high": 0.99}}))
+    step_pilot_v3(ctx, thresholds_path=tpath)
+    re_row = json.loads((tmp_path / "pilot-v1" / "stage-labels-v3" / "labels" / "run1" / "facts" / "d1_1.json").read_text())
+    # 0.95 is now inside (0.01, 0.99), so tier flips from jev -> claude!
+    assert re_row["tier"]["standalone"] == "claude"
+
+
+def test_pilot_ppi_handles_fully_paired_and_disjoint_mixed_samples():
+    from memdrift.build import _pilot_ppi
+    v2 = [{"id": f"i{k}", "standalone": "yes"} for k in range(4)]
+    # Fully paired: 0 disjoint unlabelled -> unavailable
+    v3_paired = [{"id": f"i{k}", "standalone": "yes"} for k in range(4)]
+    assert _pilot_ppi(v2, v3_paired, "standalone", "yes")["status"] == "unavailable"
+    # Mixed: 4 paired + 4 disjoint unlabelled -> ok with exact PPI estimate
+    v3_mixed = v3_paired + [{"id": f"u{k}", "standalone": "yes" if k < 2 else "no"} for k in range(4)]
+    res = _pilot_ppi(v2, v3_mixed, "standalone", "yes")
+    assert res["status"] == "ok" and res["n_gold"] == 4 and res["n_all"] == 4
+    assert abs(res["ppi_mean"] - 0.50) < 1e-12

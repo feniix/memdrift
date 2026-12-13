@@ -217,6 +217,34 @@ class ClaudeJudge:
         raise JudgeError(f"claude failed after {self.tries} tries: {last}")
 
 
+def _is_num(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _validate_jev_answers(questions: dict, answers) -> dict:
+    """Validate nested Jev answers before caching so malformed replies raise JudgeError, never poisoning cache."""
+    if not isinstance(answers, dict):
+        raise ValueError("answers is not a dict")
+    for qid, q in questions.items():
+        if qid not in answers or not isinstance(answers[qid], dict):
+            raise ValueError(f"missing or invalid answer for {qid!r}")
+        ans = answers[qid]
+        qtype = q.get("type")
+        if qtype == "noul":
+            if not _is_num(ans.get("noul")) or not (0.0 <= float(ans["noul"]) <= 1.0):
+                raise ValueError(f"invalid noul value for {qid!r}: {ans.get('noul')!r}")
+        elif qtype == "choice":
+            criteria = q.get("criteria") or {}
+            if not isinstance(ans.get("choice"), str) or (criteria and ans["choice"] not in criteria):
+                raise ValueError(f"invalid choice for {qid!r}: {ans.get('choice')!r}")
+            if not _is_num(ans.get("confidence")):
+                raise ValueError(f"invalid confidence for {qid!r}: {ans.get('confidence')!r}")
+        elif qtype == "score":
+            if not _is_num(ans.get("score")):
+                raise ValueError(f"invalid score for {qid!r}: {ans.get('score')!r}")
+    return answers
+
+
 class JevJudge:
     """TypeSafe System One (Jev) classifier client for the stage-labels-v3 cascade (ADR 0003).
 
@@ -278,7 +306,7 @@ class JevJudge:
                     self.ledger.record_jev(r.get("model") or wire_model, usage, label, price_in=self.price_in)
                 finally:
                     self.ledger.release(held)
-                answers = r["answers"]
+                answers = _validate_jev_answers(questions, r.get("answers"))
                 rec = {"answers": answers, "usage": usage, "model": r.get("model") or wire_model,
                        "cost_usd": jev_cost(usage, self.price_in)}
                 self.cache.put(key, rec)
@@ -287,7 +315,7 @@ class JevJudge:
                 last = f"HTTP {e.code}: {e.read()[:300]!r}"
                 if e.code not in RETRY_HTTP:
                     break
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError) as e:
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
                 last = f"{type(e).__name__}: {e}"
             if attempt < self.tries - 1:
                 self.sleep(2 ** attempt * 2)
