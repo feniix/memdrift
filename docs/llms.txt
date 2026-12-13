@@ -35,7 +35,8 @@ Ask the user for, then set:
 - The source banks: `printf 'banks = ["coding-agent::a", "coding-agent::b"]\n' > "$MEMDRIFT_HOME/config.toml"` (or `MEMDRIFT_BANKS=a,b`). List the server's banks with `curl -s $MEMDRIFT_SOURCE_URL/v1/default/banks` if the user is unsure.
 - `MEMDRIFT_SOURCE_URL` (default http://localhost:8888).
 - The LLM provider and model for the bench in `$MEMDRIFT_HOME/base.env` (OpenAI-compatible endpoint with a key, or a Codex login in `$MEMDRIFT_HOME/codex-auth` through the proxy).
-- `GEMINI_API_KEY` for the paid corpus steps. The `claude` CLI must be logged in (judging runs with `claude -p`).
+- `GEMINI_API_KEY` for the paid corpus steps, and optionally `TYPESAFE_API_KEY` for `pilot-v3`. The `claude` CLI must be logged in (judging runs with `claude -p`).
+- Optional `$MEMDRIFT_HOME/prices.toml` (model prices per 1M tokens) for USD / quality-per-dollar in `compare.md` and `screen-estimate`.
 - `MEMDRIFT_LIVE_BEFORE=YYYY-MM-DD`: the date the corpus is cut; pages created on or after it are left out.
 
 ## Phase 1: build the corpus (once)
@@ -89,18 +90,22 @@ Write `challengers/NAME.conf`:
 ```bash
 MODE=reflect                  # reflect (~45 min), recall (zero-LLM embedder/reranker IR), or all (end-to-end replay, hours)
 MODEL=provider/model-id       # omitted for MODE=recall
-PROVIDER=openrouter           # any Hindsight provider: openai, openrouter, minimax, gemini, openai-codex, ...
+PROVIDER=openrouter           # any Hindsight provider: openai, openrouter, minimax, gemini, openai-codex, ... (omitted for MODE=recall)
 BASE_URL=https://openrouter.ai/api/v1   # required unless PROVIDER=openai-codex or MODE=recall
 API_KEY_VAR=OPENROUTER_API_KEY          # name of the env var holding the key
 # INPUT_USD=0.30; CACHED_USD=0.05; OUTPUT_USD=1.20  # optional per-1M-token prices for compare.md USD & screen-estimate
 # EXTRA_BODY='{"thinking":{"type":"adaptive"}}'     # optional, single-quoted JSON
+# MODE=recall options: RECALL_BUDGET=mid, RECALL_MAX_TOKENS=16000, BENCH_ENV='HINDSIGHT_API_RERANKER_PROVIDER=...',
+# API_KEY_TARGET=HINDSIGHT_API_EMBEDDINGS_API_KEY (required if API_KEY_VAR is set in MODE=recall)
 ```
 
-Optional tiered screening: `SCREEN=1 SCREEN_PAID_CAP=<usd> ./challenge.sh NAME` runs `screen-v1` first (after `screen-select --apply` has been approved) and stops early if rejected (Holm-corrected one-sided paired test, deterministic Recall gate, or failed-answer gate). A Screen can only reject, never recommend. For `stage-labels-v3` (**pilot-only**; `score` wiring deferred pending an approved pilot), run `$B pilot-v3 --estimate` then `--cap N` (CLI requires `TYPESAFE_API_KEY`; OpenRouter is explicit client opt-in only).
+For `MODE=recall`: baseline recall must exist first (writes under `baseline-v1/<BASE>/recall/` — run for `run1` and `run2` after maintainer approval: `ROLE=RECALL WORKER=false VOL=hindsight-v1-<base>-recall-db ./bench/up.sh none && $B recall-only --base <base>`). If `BENCH_ENV` configures a remote/paid embedder or reranker, show an estimate and set `RECALL_PAID_CAP=<usd>` after maintainer approval.
+
+Optional tiered screening: `SCREEN=1 SCREEN_PAID_CAP=<usd> ./challenge.sh NAME` runs `screen-v1` first (after `$B screen-select --apply` has been approved; `MODE=all SCREEN=1` also requires an approved subset baseline under `baseline-v1/screen-v1/`) and stops early if rejected (Holm-corrected one-sided paired test, deterministic Recall gate, or failed-answer gate). A Screen can only reject, never recommend. For `stage-labels-v3` (**pilot-only**; `score` wiring and PPI calibration deferred pending an approved pilot), run `$B pilot-v3 --estimate` then `--cap N` (CLI requires `TYPESAFE_API_KEY`; OpenRouter is explicit client opt-in only).
 
 Then run `./challenge.sh NAME`. If some answers fail, rerun the same command (only the failed ones are retried). If they fail again because the model breaks Hindsight's response schema, `ALLOW_FAILED=1 ./challenge.sh NAME` scores them as empty answers; tell the user how many.
 
-Read `$MEMDRIFT_HOME/score/challengers/NAME/score/<rubric>/compare.md`. Each measure has baseline, challenger, diff, Holm-corrected p, the noise floor's detectable effect, and a verdict: better, worse, n.s. (not significant), or count. When `/llm-requests` traces are archived (and prices are configured in `.conf` or `$MEMDRIFT_HOME/prices.toml`), `compare.md` also reports per-stage token counts, USD, Δ USD, quality-per-dollar, and retrieval-vs-reasoning failure attribution. Lower is better for not_attempted, hallucination, missed_change, untimed_state, outdated_claims, wrong_merge, contradicted. Summarise for the user: the verdict on answer accuracy (`answer.strict`) first, then any significant measure, then failures, latency and cost. A difference smaller than the detectable effect is not evidence of a change.
+Read `$MEMDRIFT_HOME/score/challengers/NAME/score/<rubric>/compare.md`. Each measure has baseline, challenger, diff, Holm-corrected p, the noise floor's detectable effect, and a verdict: better, worse, n.s. (not significant), or count (for `MODE=recall`, `recall.ndcg10` / `recall.recall10` are evaluated with bank-clustered non-inferiority). When `/llm-requests` traces are archived (and prices are configured in `.conf` or `$MEMDRIFT_HOME/prices.toml`), `compare.md` also reports per-stage token counts, USD, Δ USD, quality-per-dollar, and retrieval-vs-reasoning failure attribution. Lower is better for not_attempted, hallucination, missed_change, untimed_state, outdated_claims, wrong_merge, contradicted. Summarise for the user: the verdict on answer accuracy (`answer.strict`, or `recall.ndcg10`/`recall.recall10` for `MODE=recall`) first, then any significant measure, then failures, latency and cost. A difference smaller than the detectable effect is not evidence of a change.
 
 ## Troubleshooting
 
@@ -109,3 +114,5 @@ Read `$MEMDRIFT_HOME/score/challengers/NAME/score/<rubric>/compare.md`. Each mea
 - HTTP 400 "requires adaptive thinking" (some MiniMax models): add `EXTRA_BODY='{"thinking":{"type":"adaptive"}}'`.
 - HTTP 402 / quota errors: the provider's plan limit. Stop, tell the user, rerun later; saved answers are kept.
 - "Reflect needs a model that follows a response schema" (500): the model breaks Hindsight's tool schema; see ALLOW_FAILED above.
+- Legacy `recall/` directory error (upgrading an existing `$MEMDRIFT_HOME` from before the `nugget_recall` rename): run `$B migrate-nugget-recall` (dry-run), then `$B migrate-nugget-recall --apply` after user approval.
+- `SCREEN=1` or remote `MODE=recall` refuses to run without a cap: show the estimate (`$B screen-estimate` for `SCREEN=1`), get user approval, and pass `SCREEN_PAID_CAP=<usd>` or `RECALL_PAID_CAP=<usd>`.

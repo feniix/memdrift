@@ -41,8 +41,9 @@ architectural decisions in [ADR 0001](docs/adr/0001-archived-baseline-isolated-s
 
 - Docker, [uv](https://docs.astral.sh/uv/), Python 3.12+
 - A Hindsight server with the banks you want to sample (the **source**, read-only)
-- Judges: the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`) and, optionally, a
-  Gemini API key (`GEMINI_API_KEY`) for the corpus reference and a second judge
+- Judges: the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`), optionally a
+  Gemini API key (`GEMINI_API_KEY`) for the corpus reference and a second judge, and optionally
+  `TYPESAFE_API_KEY` for the `stage-labels-v3` pilot (`pilot-v3`)
 - An LLM provider for the bench's Hindsight (any OpenAI-compatible endpoint, or a Codex login
   through `bench/codex_proxy.py`)
 
@@ -88,6 +89,12 @@ EOF
 | `BASELINE_MODEL` | `gpt-6.1-sol` | Model for the baseline replays |
 | `MEMDRIFT_LIVE_BEFORE` | none | Corpus cut date; source pages created on or after it are left out |
 | `CODEX_AUTH` | `$MEMDRIFT_HOME/codex-auth` if present | Codex login for the `openai-codex` provider |
+| `SCREEN` / `SCREEN_PAID_CAP` | `0` / none | Set `SCREEN=1` on `challenge.sh` to run `screen-v1` early stopping first (`SCREEN_PAID_CAP` required for metered providers) |
+| `RECALL_PAID_CAP` | none | Required USD cap on `challenge.sh` when `MODE=recall` uses a remote/paid embedder or reranker |
+
+Optional model prices for `compare.md` USD accounting and `screen-estimate` can be placed in
+`$MEMDRIFT_HOME/prices.toml` (or per-challenger `INPUT_USD` / `CACHED_USD` / `OUTPUT_USD` in
+`challengers/NAME.conf`).
 
 The bench runs as the container `hindsight-bench` on `127.0.0.1:18888`, with one Docker volume per
 run, and never touches any other container.
@@ -98,9 +105,9 @@ run, and never touches any other container.
 |---|---|
 | `build.py` | The pipeline: corpus, replay, labelling, scoring, noise floor, challengers. |
 | `replay.py` | Date-ordered replay into the bench, with snapshots per stage; resumes and saves after every answer. |
-| `judges.py` | `GeminiJudge` (Gemini API), `JevJudge` (TypeSafe System One direct API with OpenRouter fallback), and `ClaudeJudge` (headless `claude -p` with hooks, tools, MCP servers and session persistence disabled, so judging never becomes memory). |
+| `judges.py` | `GeminiJudge` (Gemini API), `JevJudge` (TypeSafe System One direct API by default; OpenRouter explicit opt-in only), and `ClaudeJudge` (headless `claude -p` with hooks, tools, MCP servers and session persistence disabled, so judging never becomes memory). |
 | `labels.py` | The frozen `stage-labels-v2` rubric and per-stage labelling. |
-| `cascade.py` | The versioned `stage-labels-v3` 3-tier scoring cascade (`Code → Jev → ClaudeJudge`, PPI-calibrated) and pilot agreement reporting. |
+| `cascade.py` | Pilot-only `stage-labels-v3` 3-tier scoring cascade (`Code → Jev → ClaudeJudge`) and pilot agreement reporting (`score` wiring and PPI calibration deferred pending an approved pilot). |
 | `screen.py` | Versioned `screen-v1` stratified selection and Holm-corrected early-stop evaluation. |
 | `measures.py` | Per-unit measures, deterministic Recall IR metrics, retrieval-vs-reasoning attribution, and the paired challenger comparison. |
 | `stats.py` | Wilson and Beta intervals, sign and paired permutation tests, cluster bootstrap, TOST, Holm, κ and π, prediction-powered mean. |

@@ -74,6 +74,7 @@ footer{color:var(--muted);font-size:.88rem;margin-top:60px;border-top:1px solid 
     <a class="btn primary" href="https://github.com/feniix/memdrift">GitHub repository</a>
     <a class="btn" href="llms.txt">llms.txt for agents</a>
     <a class="btn" href="https://github.com/feniix/memdrift/blob/main/DESIGN.md">Design</a>
+    <a class="btn" href="https://github.com/feniix/memdrift/blob/main/GLOSSARY.md">Glossary</a>
   </div>
 </header>
 
@@ -95,7 +96,7 @@ Ask me before anything that costs money.</code></pre>
 <h2 id="setup">0. Setup</h2>
 <p class="lede">About 10 minutes.</p>
 <ol class="steps">
-  <li><b>Check the requirements</b>Docker, <a href="https://docs.astral.sh/uv/">uv</a>, Python 3.12+, a Hindsight server with the banks you want to measure, the <a href="https://claude.com/claude-code">Claude Code</a> CLI logged in (it is the judge), and a Gemini API key for the corpus steps.</li>
+  <li><b>Check the requirements</b>Docker, <a href="https://docs.astral.sh/uv/">uv</a>, Python 3.12+, a Hindsight server with the banks you want to measure, the <a href="https://claude.com/claude-code">Claude Code</a> CLI logged in (it is the judge), a Gemini API key for the corpus steps, and optionally <code>TYPESAFE_API_KEY</code> for the <code>stage-labels-v3</code> pilot (<code>pilot-v3</code>).</li>
   <li><b>Clone and test</b>
 <pre><code>git clone https://github.com/feniix/memdrift && cd memdrift
 uv sync && uv run pytest -q</code></pre></li>
@@ -151,12 +152,13 @@ export GEMINI_API_KEY=...</code></pre></li>
   <li><b>Write a challenger</b>
 <pre><code>cat &gt; challengers/my-model.conf &lt;&lt;'EOF'
 MODE=reflect                          # or: recall (zero-LLM embedder/reranker IR) | all (end-to-end replay, hours)
-MODEL=vendor/model-id
-PROVIDER=openrouter                   # any Hindsight provider
-BASE_URL=https://openrouter.ai/api/v1 # required unless PROVIDER=openai-codex
+MODEL=vendor/model-id                 # omitted for MODE=recall
+PROVIDER=openrouter                   # any Hindsight provider (omitted for MODE=recall)
+BASE_URL=https://openrouter.ai/api/v1 # required unless PROVIDER=openai-codex or MODE=recall
 API_KEY_VAR=OPENROUTER_API_KEY        # the variable's name, never the key
+# INPUT_USD=0.30; CACHED_USD=0.05; OUTPUT_USD=1.20  # optional per-1M-token prices for USD accounting
 EOF</code></pre></li>
-  <li><b>Run it</b><code>./challenge.sh my-model</code> (or prefix <code>SCREEN=1 SCREEN_PAID_CAP=&lt;usd&gt;</code> to run <code>screen-v1</code> early stopping first). It copies the baseline's banks into the challenger's own volume, answers every question, scores the answers (via <code>stage-labels-v2</code>; <code>stage-labels-v3</code> Jev cascade available via <code>pilot-v3</code>) and compares them with the baseline. If some answers fail, run it again: only the failed ones are retried.</li>
+  <li><b>Run it</b><code>./challenge.sh my-model</code> (or prefix <code>SCREEN=1 SCREEN_PAID_CAP=&lt;usd&gt;</code> to run <code>screen-v1</code> reject-only early stopping first). For <code>MODE=reflect</code>, it copies the baseline's banks into the challenger's own volume, answers every question, scores them with the frozen <code>stage-labels-v2</code> rubric (<code>stage-labels-v3</code> Jev cascade is currently pilot-only via <code>pilot-v3</code>), and writes <code>compare.md</code>. For <code>MODE=recall</code>, it imports archived consolidated snapshots into a zero-LLM container (<code>HINDSIGHT_API_LLM_PROVIDER=none</code>) and scores IR metrics deterministically (set <code>RECALL_PAID_CAP=&lt;usd&gt;</code> if using a remote/paid embedder or reranker). If some answers fail, run it again: only the failed ones are retried.</li>
 </ol>
 <div class="note warn">Pay-per-token providers cost real money: a gpt-6.1-sol-class model costs about $0.25 per answer, so about $60 a run; small models can cost under $2. Estimate before you run.</div>
 
@@ -171,7 +173,7 @@ EOF</code></pre></li>
 <tr><td>noise-floor detectable</td><td>The smallest difference this benchmark can see for that measure.</td></tr>
 <tr><td>verdict</td><td><b>better</b>, <b>worse</b>, <b>n.s.</b> (not significant: no evidence of a change), or <b>count</b> (a size, not a quality).</td></tr>
 </tbody></table></div>
-<p>Start with <code>answer.strict</code> (answer accuracy). For measures like hallucination, outdated claims and not attempted, lower is better; the verdict already accounts for that.</p>
+<p>Start with <code>answer.strict</code> (answer accuracy) — or <code>recall.ndcg10</code> / <code>recall.recall10</code> (bank-clustered non-inferiority) for <code>MODE=recall</code> challengers. For measures like hallucination, outdated claims and not attempted, lower is better; the verdict already accounts for that.</p>
 <h3>Example</h3>
 <div class="tbl"><table>
 <thead><tr><th>Model (reflect, 237 questions)</th><th>Accuracy</th><th>Facts covered</th><th>Verdict</th></tr></thead>
@@ -193,6 +195,8 @@ EOF</code></pre></li>
 <tr><td>2. Baseline ×2</td><td>~11.5 h per run (2 lanes)</td><td>—</td><td>bench LLM tokens</td></tr>
 <tr><td>3. Score + noise</td><td>~8 h</td><td>—</td><td>~2,200 Claude calls</td></tr>
 <tr><td>4. Each challenger (reflect)</td><td>~45 min + scoring</td><td>1 min</td><td>$0 on a subscription; $2–60 pay-per-token</td></tr>
+<tr><td>4b. Each challenger (recall, zero-LLM)</td><td>minutes</td><td>1 min</td><td>$0 for local embedder/reranker (deterministic IR)</td></tr>
+<tr><td>4c. Tiered screen (<code>SCREEN=1</code>)</td><td>~5–15 min</td><td>1 min</td><td>fraction of full replay; rejects bad configs early</td></tr>
 </tbody></table></div>
 
 <h2 id="trouble">Troubleshooting</h2>
@@ -204,6 +208,8 @@ EOF</code></pre></li>
 <tr><td>400 "requires adaptive thinking"</td><td>Add <code>EXTRA_BODY='{"thinking":{"type":"adaptive"}}'</code> (single quotes).</td></tr>
 <tr><td>402 or quota errors</td><td>The provider's plan limit. Rerun later; saved answers are kept.</td></tr>
 <tr><td>500 "Reflect needs a model that follows a response schema"</td><td>The model breaks Hindsight's tool schema. Rerun once; if it persists, <code>ALLOW_FAILED=1 ./challenge.sh NAME</code> scores those as empty answers.</td></tr>
+<tr><td>Legacy <code>recall/</code> directory error on an existing <code>$MEMDRIFT_HOME</code></td><td>Run <code>$B migrate-nugget-recall</code> (dry-run), then <code>$B migrate-nugget-recall --apply</code> to rename to <code>nugget_recall/</code>.</td></tr>
+<tr><td><code>SCREEN=1</code> or remote <code>MODE=recall</code> refuses to run</td><td>Paid-step gate: show the estimate (<code>$B screen-estimate</code> for <code>SCREEN=1</code>) and pass <code>SCREEN_PAID_CAP=&lt;usd&gt;</code> or <code>RECALL_PAID_CAP=&lt;usd&gt;</code>.</td></tr>
 <tr><td>A step was interrupted</td><td>Run the same command again. Every step resumes.</td></tr>
 </tbody></table></div>
 
