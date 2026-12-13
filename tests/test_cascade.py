@@ -168,18 +168,19 @@ def test_pilot_v3_estimate_is_read_only_and_judge_error_marks_item_missing(tmp_p
     step_pilot_v3(ctx)
     agr = json.loads((tmp_path / "pilot-v1" / "stage-labels-v3" / "agreement.json").read_text())
     assert agr["agreement"]["facts"]["standalone"]["n"] == 2  # d1#1 across run1 + run2 succeeded
-    # Fully paired pilot has 0 disjoint unlabelled items -> PPI reports unavailable rather than collapsing to v2 mean!
-    assert agr["ppi"]["facts.standalone"]["status"] == "unavailable"
+    # Complete pilot is fully paired -> PPI explicitly deferred to full scoring.
+    assert agr["ppi"]["status"] == "deferred"
     missing_file = tmp_path / "pilot-v1" / "stage-labels-v3" / "labels" / "run1" / "facts" / "d1_0.json"
-    assert json.loads(missing_file.read_text())["missing"] is True
+    saved_missing = json.loads(missing_file.read_text())
+    assert saved_missing["missing"] is True and saved_missing["rubric"] == cascade.rubric_hash_v3()
 
     # Running a second pilot with tighter thresholds invalidates saved fingerprints and re-evaluates!
     tpath = tmp_path / "tight-thresholds.json"
     tpath.write_text(json.dumps({"facts.standalone": {"noul_low": 0.01, "noul_high": 0.99}}))
     step_pilot_v3(ctx, thresholds_path=tpath)
     re_row = json.loads((tmp_path / "pilot-v1" / "stage-labels-v3" / "labels" / "run1" / "facts" / "d1_1.json").read_text())
-    # 0.95 is now inside (0.01, 0.99), so tier flips from jev -> claude!
-    assert re_row["tier"]["standalone"] == "claude"
+    # 0.95 is now inside (0.01, 0.99), so tier flips from jev -> claude, and explicit rubric hash is stored!
+    assert re_row["tier"]["standalone"] == "claude" and re_row["rubric"] == cascade.rubric_hash_v3()
 
 
 def test_pilot_ppi_handles_fully_paired_and_disjoint_mixed_samples():

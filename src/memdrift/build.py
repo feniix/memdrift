@@ -1143,25 +1143,29 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
     jev, claude = ctx.jev(), ctx.claude()
     nug = {n["id"]: n for r in I["refs"].values() for n in r["nuggets"]}
 
+    rubric = cascade.rubric_hash_v3()
+
     def run_item(rel_key: str, item_id: str, fp: str, fn) -> dict:
         path = ldir / f"{rel_key}.json"
         if path.exists():
             rec = load(path)
-            if not rec.get("missing") and rec.get("fingerprint") == fp:
+            if not rec.get("missing") and rec.get("fingerprint") == fp and rec.get("rubric") == rubric:
                 return rec
         try:
             got = fn()
             got["id"] = item_id
+            got["rubric"] = rubric
             got["fingerprint"] = fp
         except JudgeError as e:
             print(f"  failed {rel_key}: {e}", flush=True)
-            got = {"id": item_id, "missing": True, "error": str(e), "fingerprint": fp}
+            got = {"id": item_id, "rubric": rubric, "missing": True, "error": str(e), "fingerprint": fp}
         save(path, got)
         return got
 
     v2_facts, v3_facts = [], []
     v2_obs, v3_obs = [], []
     v2_answers, v3_answers = [], []
+    missing_v2_answers: list[str] = []
     for run in PILOT_RUNS:
         for f in sorted((v2_claude / run / "facts").glob("*.json")):
             for row in load(f)["labels"]:
@@ -1201,9 +1205,12 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
                         thresholds=thresholds, label=lbl,
                     ),
                 ))
-        for f in sorted((v2_claude / run / "answer").glob("*.json")):
-            a_v2 = load(f)["labels"]
-            qid = a_v2["id"]
+        for qid in I["sample"]["questions"]:
+            v2_path = v2_claude / run / "answer" / f"{qid}.json"
+            if not v2_path.exists():
+                missing_v2_answers.append(f"{run}/answer/{qid}")
+                continue
+            a_v2 = load(v2_path)["labels"]
             q = I["questions"][qid]
             sb = pilot.short(q["bank"])
             ans_row = next(a for a in load(I["base"] / run / f"reflect-{sb}.json")["answers"] if a["id"] == qid)
@@ -1211,8 +1218,11 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
             old = [nug[x] for x in q.get("outdated", []) if x in nug]
             aid = f"{run}/answer/{qid}"
             v2_answers.append({**a_v2, "id": aid})
-            fp = cascade.item_fingerprint(thresholds, {"q": q["question"], "ans": ans_row.get("answer") or "",
-                                                       "nuggets": [n["id"] for n in ns], "outdated": [n["id"] for n in old]})
+            fp = cascade.item_fingerprint(thresholds, {
+                "q": q["question"], "qtype": q.get("type", ""), "gold": q.get("answer", ""),
+                "ans": ans_row.get("answer") or "", "nuggets": [n["text"] for n in ns],
+                "outdated": [n["text"] for n in old],
+            })
             v3_answers.append(run_item(
                 f"{run}/answer/{safe(qid)}", aid, fp,
                 lambda q_=q, ans=ans_row.get("answer") or "", ns_=ns, old_=old, lbl=aid: cascade.label_answer_small_state(
@@ -1229,18 +1239,19 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
     }
 
     ppi = {
-        "facts.standalone": _pilot_ppi(v2_facts, v3_facts, "standalone", "yes"),
-        "facts.in_mission": _pilot_ppi(v2_facts, v3_facts, "in_mission", "yes"),
-        "observations.outdated": _pilot_ppi(v2_obs, v3_obs, "outdated", "yes"),
-        "answer.grade_correct": _pilot_ppi(v2_answers, v3_answers, "grade", "correct"),
-        "answer.outdated": _pilot_ppi(v2_answers, v3_answers, "outdated", "yes"),
+        "status": "deferred",
+        "reason": "complete pilot is fully paired with stage-labels-v2; PPI calibration runs against disjoint unlabelled items during full scoring once pilot-v3 is approved",
     }
 
     save(out / "agreement.json", {
-        "rubric": cascade.rubric_hash_v3(), "against": labels.rubric_hash(),
-        "thresholds": cascade.effective_thresholds(thresholds), "agreement": agr, "ppi": ppi,
+        "rubric": rubric, "against": labels.rubric_hash(),
+        "thresholds": cascade.effective_thresholds(thresholds),
+        "missing_v2_answers": missing_v2_answers,
+        "agreement": agr, "ppi": ppi,
     })
-    lines = [f"# Pilot v3 agreement: {cascade.rubric_hash_v3()} vs {labels.rubric_hash()}", ""]
+    lines = [f"# Pilot v3 agreement: {rubric} vs {labels.rubric_hash()}", ""]
+    if missing_v2_answers:
+        lines += [f"- warning: missing stage-labels-v2 answer labels ({len(missing_v2_answers)}): {', '.join(missing_v2_answers[:5])}", ""]
     for st, fs in agr.items():
         for field, r in fs.items():
             if r.get("n"):
@@ -1249,13 +1260,7 @@ def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
                     f"- {st}.{field}: n={r['n']}, agreement {r['agreement']:.0%}, PABAK {r['pabak']:.2f}, "
                     f"kappa {k}, escalated {r['escalation_rate']:.0%} (of {r['n_model_graded']} model-graded)"
                 )
-    if ppi:
-        lines += ["", "## PPI-calibrated estimates", ""]
-        for k, r in ppi.items():
-            if r.get("status") == "unavailable":
-                lines.append(f"- {k}: unavailable ({r['reason']}; n_gold={r['n_gold']}, n_unlabelled={r['n_unlabelled']})")
-            else:
-                lines.append(f"- {k}: PPI {r['ppi_mean']:.3f} [{r['lo']:.3f}, {r['hi']:.3f}] (raw surrogate {r['raw_surrogate_mean']:.3f}, n_gold={r['n_gold']}, n_unlabelled={r['n_all']})")
+    lines += ["", f"PPI: {ppi['status']} ({ppi['reason']})."]
     write_atomic(out / "agreement.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
     print(ctx.ledger.summary())

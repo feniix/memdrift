@@ -165,7 +165,7 @@ EOF</code></pre></li>
 <div class="tbl"><table>
 <thead><tr><th>Column</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td>baseline / challenger</td><td>Mean per unit, paired over the same questions, facts or pages.</td></tr>
+<tr><td>baseline / challenger</td><td>Mean per unit, paired over the same questions, facts or pages. When <code>/llm-requests</code> traces and prices (<code>.conf</code> or <code>$MEMDRIFT_HOME/prices.toml</code>) are present, <code>compare.md</code> also shows per-stage USD, Δ USD, quality-per-dollar, and retrieval-vs-reasoning attribution.</td></tr>
 <tr><td>diff</td><td>Challenger minus baseline.</td></tr>
 <tr><td>p (Holm)</td><td>Paired permutation test, corrected for testing many measures at once.</td></tr>
 <tr><td>noise-floor detectable</td><td>The smallest difference this benchmark can see for that measure.</td></tr>

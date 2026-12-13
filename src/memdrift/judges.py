@@ -295,20 +295,27 @@ class JevJudge:
         url, api_key, wire_model = self._endpoint()
         body = {"model": wire_model, "state": state, "questions": questions}
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+        # Conservative pre-send bound (~2 chars/token) so large inputs cannot bypass cap_usd.
+        est_input_tokens = max(1, len(json.dumps(body, ensure_ascii=False)) // 2)
+        reserve_usd = max(self.expected_usd, jev_cost({"input_tokens": est_input_tokens}, self.price_in))
         last = None
         for attempt in range(self.tries):
-            held = self.ledger.reserve(self.expected_usd)
+            held = self.ledger.reserve(reserve_usd)
             try:
                 try:
                     with _slots("jev", 12):
                         r = self.post(url, body, headers, self.timeout)
-                    usage = r.get("usage") or {}
-                    self.ledger.record_jev(r.get("model") or wire_model, usage, label, price_in=self.price_in)
+                    raw_usage = r.get("usage")
+                    if isinstance(raw_usage, dict) and isinstance(raw_usage.get("input_tokens"), int) and raw_usage["input_tokens"] > 0:
+                        usage = raw_usage
+                    else:
+                        # Conservative billing when provider omits usage (never silently bill $0).
+                        usage = {"input_tokens": est_input_tokens, "output_tokens": 0, "estimated": True}
+                    cost_usd = self.ledger.record_jev(r.get("model") or wire_model, usage, label, price_in=self.price_in)
                 finally:
                     self.ledger.release(held)
                 answers = _validate_jev_answers(questions, r.get("answers"))
-                rec = {"answers": answers, "usage": usage, "model": r.get("model") or wire_model,
-                       "cost_usd": jev_cost(usage, self.price_in)}
+                rec = {"answers": answers, "usage": usage, "model": r.get("model") or wire_model, "cost_usd": cost_usd}
                 self.cache.put(key, rec)
                 return {**rec, "cached": False}
             except urllib.error.HTTPError as e:

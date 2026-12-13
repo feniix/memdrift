@@ -277,3 +277,27 @@ def test_jev_judge_validates_nested_answers_and_does_not_cache_malformed_replies
     with pytest.raises(JudgeError, match="invalid choice"):
         j1.classify({"x": 2}, {"ok": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}, "v3")
     assert cache.get(j1.key({"x": 2}, {"ok": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}, "v3")) is None
+
+
+def test_jev_judge_bounds_large_request_before_send_and_bills_conservatively_when_usage_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-key")
+    # 60k chars -> ~30k estimated tokens -> ~$0.00126 at $0.042/1M -> exceeds $0.001 cap BEFORE sending!
+    called = []
+
+    def post(url, body, headers, timeout):
+        called.append(1)
+        return {"model": "jev-latest", "answers": {"ok": {"type": "noul", "noul": 0.9}}}  # missing usage!
+
+    tight = Ledger(tmp_path / "tight.jsonl", cap_usd=0.001, on_cap=lambda s, c: None)
+    with pytest.raises(BudgetStop):
+        JevJudge(Cache(tmp_path / "c1"), tight, post=post, sleep=lambda s: None).classify(
+            {"big": "a" * 60_000}, {"ok": {"type": "noul"}}, "v3"
+        )
+    assert called == []  # blocked BEFORE sending
+
+    # With sufficient cap, missing `usage` in reply still bills conservatively (> 0, never $0).
+    ok_ledger = Ledger(tmp_path / "ok.jsonl", cap_usd=0.10, on_cap=lambda s, c: None)
+    rec = JevJudge(Cache(tmp_path / "c2"), ok_ledger, post=post, sleep=lambda s: None).classify(
+        {"text": "hello world" * 100}, {"ok": {"type": "noul"}}, "v3"
+    )
+    assert rec["usage"]["estimated"] is True and rec["cost_usd"] > 0 and ok_ledger.spent > 0
