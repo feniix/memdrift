@@ -732,8 +732,11 @@ running (§11).
      with its own pilot and agreement check against `stage-labels-v2` before adoption:
    - **Tier 1 (Code, $0):** `recall` IR metrics, identifier matching, evidence-quote validation,
      counts, lengths.
-   - **Tier 2 (TypeSafe Jev System One, ~$0.00005/call):** high-agreement binary/enum labels
-     (`support`, `standalone`, `in_mission`, `outdated`, `trap`).
+   - **Tier 2 (TypeSafe Jev System One, ~$0.042/1M input tokens observed 2026-12-10):** small-state,
+     quote-free binary/enum labels (`facts.standalone`, `facts.in_mission`, `observations.outdated`,
+     `answer.outdated`, `answer.grade`, and `corpus-v2` `trap`). *(Updated 2026-12-12: `facts.support`
+     stays on Tier 3 `ClaudeJudge` so verbatim evidence-quote verification over long documents is
+     preserved, matching Issue #2.)*
    - **Tier 3 (`ClaudeJudge` subscription escalation):** low-confidence Tier 2 items and complex
      labels (nugget matching, claim splitting).
    - Cascade rates are calibrated with `stats.ppi_mean` against the human/Claude gold sample.

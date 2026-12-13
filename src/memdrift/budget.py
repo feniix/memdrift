@@ -28,8 +28,9 @@ PRICES = {  # USD per 1M tokens, ai.google.dev pricing page (updated 2026-10-27)
     "gemini-4-hydrogen": {"in": 1.50, "out": 7.50},
     "gemini-3.8-flash": {"in": 0.75, "out": 3.75},  # until 2026-12-31; $1.50 / $7.50 from 2027-01-01
 }
-# TypeSafe System One (Jev): input-only billing (output tokens free per api.typesafe.ai OpenAPI spec);
-# observed rate $0.042 / 1M input tokens on jev-latest (overridable in $MEMDRIFT_HOME/prices.toml).
+# TypeSafe System One (Jev): input-only billing (output tokens free per api.typesafe.ai OpenAPI spec).
+# Rate observed 2026-12-10 from live jev-latest response usage ($0.000051912 / 1,236 input tokens = $0.042/1M);
+# TypeSafe publishes no pricing page yet — override via `[models."jev-latest"] in = ...` in $MEMDRIFT_HOME/prices.toml.
 JEV_INPUT_USD_PER_M = 0.042
 
 
@@ -64,9 +65,9 @@ def load_prices(home: Path | None = None) -> dict[str, dict[str, float]]:
         print(f"warning: ignoring invalid {path}: {e}", file=sys.stderr)
         return table
     for model, entry in (raw.get("models") or {}).items():
-        if isinstance(entry, dict) and "in" in entry and "out" in entry:
+        if isinstance(entry, dict) and "in" in entry:
             try:
-                p = {"in": float(entry["in"]), "out": float(entry["out"])}
+                p = {"in": float(entry["in"]), "out": float(entry.get("out", 0.0))}
                 if "cached" in entry:
                     p["cached"] = float(entry["cached"])
             except (TypeError, ValueError) as e:
@@ -151,9 +152,10 @@ class Estimate:
     calls: int
     usd: float
     claude_calls: int
+    provider: str = "Gemini"
 
     def __str__(self) -> str:
-        return f"{self.calls} Gemini calls, about ${self.usd:.2f}; {self.claude_calls} Claude calls (subscription)"
+        return f"{self.calls} {self.provider} calls, about ${self.usd:.2f}; {self.claude_calls} Claude calls (subscription)"
 
 
 def estimate(model: str, calls: int, avg_in: int, avg_out: int, claude_calls: int = 0) -> Estimate:
@@ -187,6 +189,7 @@ class Ledger:
         self.on_cap = on_cap
         self.lock = threading.Lock()
         self.spent = 0.0
+        self.gemini_usd = 0.0
         self.pending = 0.0  # reserved by calls still in flight
         self.dearest = 0.0  # the most any single call has cost so far
         self.claude_calls = 0
@@ -198,6 +201,7 @@ class Ledger:
                 rec = json.loads(line)
                 if rec["kind"] == "gemini":
                     self.spent += rec["usd"]
+                    self.gemini_usd += rec["usd"]
                     self.dearest = max(self.dearest, rec["usd"])
                 elif rec["kind"] == "jev":
                     self.spent += rec["usd"]
@@ -234,6 +238,7 @@ class Ledger:
         usd = gemini_cost(model, usage)
         with self.lock:
             self.spent += usd
+            self.gemini_usd += usd
             self.dearest = max(self.dearest, usd)
             self._append({"kind": "gemini", "model": model, "usd": usd, "usage": usage, "label": label})
         return usd
@@ -261,8 +266,9 @@ class Ledger:
             f.write(json.dumps(rec) + "\n")
 
     def summary(self) -> str:
-        parts = [f"API ${self.spent:.2f} of ${self.cap:.2f} cap"]
+        parts = [f"Gemini ${self.gemini_usd:.2f}"]
         if self.jev_calls:
             parts.append(f"Jev {self.jev_calls} calls (${self.jev_usd:.4f})")
+        parts.append(f"total ${self.spent:.2f} of ${self.cap:.2f} cap")
         parts.append(f"Claude {self.claude_calls} calls")
         return "; ".join(parts)

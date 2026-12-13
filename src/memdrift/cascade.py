@@ -3,13 +3,14 @@
 Leaves `labels.py`'s frozen `stage-labels-v2:68431ba7780a` rubric completely untouched.
 
 Tier split by state shape:
-- Tier 1 (Code, $0): Recall IR metrics, identifier matching, evidence-quote validation.
+- Tier 1 (Code, $0): deterministic retrieval IR metrics (Recall stage), identifier matching, evidence-quote validation.
 - Tier 2 (TypeSafe Jev System One): small-state, quote-free labels (`facts.standalone`,
-  `facts.in_mission`, `observations.outdated`, `answer.outdated`, `answer.grade`, and future `trap`).
+  `facts.in_mission`, `observations.outdated`, `answer.outdated`, `answer.grade`).
 - Tier 3 (`ClaudeJudge` subscription escalation): uncertain Tier 2 items (default choice confidence
   < 0.70 or noul probability in (0.15, 0.85), tunable per label on the pilot to >= 0.85 agreement)
   and all document-scale / quote-verified / multi-nugget labels (`facts.support` + verbatim quote,
   `facts.matches`, `observations.attribution` claim splitting, `nugget_recall`).
+  Note: full `score` wiring happens in a follow-up PR once `pilot-v3` confirms >= 0.85 agreement.
 """
 
 from __future__ import annotations
@@ -81,9 +82,67 @@ TRAP_Q = {
 
 
 def rubric_hash_v3() -> str:
+    # Hash only active stage-labels-v3 questions (TRAP_Q belongs to trap-labels-v1 for corpus-v2).
     return RUBRIC_VERSION_V3 + ":" + digest([
-        FACT_STANDALONE_Q, FACT_IN_MISSION_Q, OBS_OUTDATED_Q, ANSWER_GRADE_Q, ANSWER_OUTDATED_Q, TRAP_Q,
+        FACT_STANDALONE_Q, FACT_IN_MISSION_Q, OBS_OUTDATED_Q, ANSWER_GRADE_Q, ANSWER_OUTDATED_Q,
     ])[:12]
+
+
+_FACT_ESC_SCHEMA = {
+    "type": "object",
+    "properties": {"rationale": {"type": "string"}, "standalone": labels.YN, "in_mission": labels.YN},
+    "required": ["rationale", "standalone", "in_mission"],
+}
+
+_OBS_ESC_SCHEMA = {
+    "type": "object",
+    "properties": {"rationale": {"type": "string"}, "outdated": labels.YN},
+    "required": ["rationale", "outdated"],
+}
+
+_ANS_ESC_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "rationale": {"type": "string"},
+        "grade": {"type": "string", "enum": ["correct", "incorrect", "not_attempted"]},
+        "outdated": labels.YN,
+    },
+    "required": ["rationale", "grade", "outdated"],
+}
+
+
+def claude_escalate_fact(fact: dict, mission: str, claude, label: str = "") -> dict:
+    """Real Tier 3 ClaudeJudge escalation for uncertain `facts.standalone` / `facts.in_mission`."""
+    prompt = (
+        f"Grade this extracted FACT.\nMISSION CONTEXT:\n{mission}\n\n"
+        f"FACT [{fact.get('date') or 'no date'}]: {fact['text']}\n\n"
+        "- standalone: no only if the fact alone leaves a reference unresolved ('it', 'this change', 'the configs', 'this pane', 'this chunk'); else yes.\n"
+        "- in_mission: yes if project technical content (decision, cause, outcome, state, gotcha, identifier); no if chatter or meta-remark about the document."
+    )
+    return claude.call(prompt, _FACT_ESC_SCHEMA, rubric=rubric_hash_v3(), label=f"{label}:esc")["json"]
+
+
+def claude_escalate_observation_outdated(obs: dict, changes: list[dict], claude, label: str = "") -> dict:
+    """Real Tier 3 ClaudeJudge escalation for uncertain `observations.outdated`."""
+    prompt = (
+        f"KNOWN CHANGES:\n{labels.change_lines(changes)}\n\nOBSERVATION:\n{obs['text']}\n\n"
+        "- outdated: yes only if the observation states as CURRENT the earlier state of a KNOWN CHANGE in a way "
+        "the later state contradicts ('previously X, now Y' is history: no)."
+    )
+    return claude.call(prompt, _OBS_ESC_SCHEMA, rubric=rubric_hash_v3(), label=f"{label}:esc")["json"]
+
+
+def claude_escalate_answer(q: dict, answer: str, nuggets: list[dict], outdated: list[dict], claude, label: str = "") -> dict:
+    """Real Tier 3 ClaudeJudge escalation for uncertain `answer.grade` / `answer.outdated`."""
+    nug_txt = "\n".join(f"- {n['text']}" for n in nuggets) or "(none)"
+    old_txt = "\n".join(f"- {n['text']}" for n in outdated) or "(none)"
+    prompt = (
+        f"QUESTION ({q.get('type', '')}): {q['question']}\nGOLD ANSWER: {q.get('answer', '')}\n"
+        f"GOLD NUGGETS:\n{nug_txt}\nOUTDATED STATES:\n{old_txt}\n\nANSWER:\n{answer}\n\n"
+        "- grade: correct | incorrect | not_attempted (for unanswerable questions, declining is not_attempted).\n"
+        "- outdated: yes only if the answer states an OUTDATED STATE as currently true; else no."
+    )
+    return claude.call(prompt, _ANS_ESC_SCHEMA, rubric=rubric_hash_v3(), label=f"{label}:esc")["json"]
 
 
 def _noul_uncertain(prob: float, thresholds: dict | None, label_name: str) -> bool:
@@ -131,16 +190,16 @@ def label_observation_outdated(obs: dict, changes: list[dict], jev, claude_fallb
                                thresholds: dict | None = None, label: str = "") -> dict:
     """Tier 2 Jev for `observations.outdated`, escalating uncertain items to Claude."""
     if not changes:
-        return {"id": obs["id"], "outdated": "no", "jev_prob": 0.0, "tier": "code"}
+        return {"id": obs["id"], "outdated": "no", "jev_prob": 0.0, "tier": {"outdated": "code"}}
     state = {"observation": obs["text"], "known_changes": changes}
     res = jev.classify(state, {"outdated": OBS_OUTDATED_Q}, rubric=rubric_hash_v3(), label=label)
     prob = float(res["answers"]["outdated"]["noul"])
-    out = {"id": obs["id"], "outdated": "yes" if prob >= 0.5 else "no", "jev_prob": prob, "tier": "jev"}
+    out = {"id": obs["id"], "outdated": "yes" if prob >= 0.5 else "no", "jev_prob": prob, "tier": {"outdated": "jev"}}
     if _noul_uncertain(prob, thresholds, "observations.outdated") and claude_fallback is not None:
         fb = claude_fallback(obs)
         if "outdated" in fb:
             out["outdated"] = fb["outdated"]
-            out["tier"] = "claude"
+            out["tier"]["outdated"] = "claude"
     return out
 
 
@@ -204,9 +263,11 @@ def label_trap(item_id: str, answer: str, trap_text: str, jev, claude_fallback=N
 
 def pilot_agreement(v2_items: list[dict], v3_items: list[dict], fields: list[str]) -> dict:
     """Compare stage-labels-v3 cascade labels against stage-labels-v2 gold labels: reports agreement,
-    Cohen's kappa, PABAK (`2 * agreement - 1`, for skewed labels), and Claude escalation rate."""
+    Cohen's kappa, PABAK (`2 * agreement - 1`, for skewed labels), and Claude escalation rate over
+    paired items whose tier is `jev` or `claude` (excluding tier `code` items never sent to Jev)."""
     cmp = labels.compare(v2_items, v3_items, fields)
-    by_id = {x["id"]: x for x in v3_items if not x.get("missing")}
+    v2_ids = {x["id"] for x in v2_items if not x.get("missing")}
+    paired_v3 = {x["id"]: x for x in v3_items if not x.get("missing") and x["id"] in v2_ids}
     out = {}
     for f, r in cmp.items():
         if not r.get("n"):
@@ -215,10 +276,11 @@ def pilot_agreement(v2_items: list[dict], v3_items: list[dict], fields: list[str
         pabak = 2.0 * r["agreement"] - 1.0
         tiers = [
             (x["tier"].get(f) if isinstance(x.get("tier"), dict) else x.get("tier"))
-            for x in by_id.values()
+            for x in paired_v3.values()
         ]
-        esc = sum(1 for t in tiers if t == "claude") / len(tiers) if tiers else 0.0
-        out[f] = {**r, "pabak": pabak, "escalation_rate": esc}
+        model_tiers = [t for t in tiers if t in ("jev", "claude")]
+        esc = sum(1 for t in model_tiers if t == "claude") / len(model_tiers) if model_tiers else 0.0
+        out[f] = {**r, "pabak": pabak, "escalation_rate": esc, "n_model_graded": len(model_tiers)}
     return out
 
 

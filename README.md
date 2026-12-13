@@ -18,8 +18,8 @@ state, misses a change, or merges two states into one.
    probe documents that change a known state). LLM drafters write, a second model reviews, and a
    small human spot check calibrates the judges.
 2. **Baseline.** It replays the corpus in date order into a throwaway Hindsight container, twice,
-   and archives every stage (`retain`, `recall`, `consolidation`, `refresh`, `reflect`) plus
-   `/llm-requests` trace summaries.
+   and archives `retain`, `consolidation`, `refresh`, and `reflect` outputs plus `/llm-requests`
+   trace summaries (`recall` runs zero-LLM against the archived consolidated snapshots).
 3. **Scoring.** An LLM judge (or the versioned `stage-labels-v3` 3-tier `Code → Jev → ClaudeJudge`
    cascade, PPI-calibrated) labels every unit with a frozen rubric, while `recall` is scored
    deterministically with `pytrec_eval`-aligned IR metrics. Two baseline runs give the **noise

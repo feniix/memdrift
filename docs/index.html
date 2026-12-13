@@ -156,7 +156,7 @@ PROVIDER=openrouter                   # any Hindsight provider
 BASE_URL=https://openrouter.ai/api/v1 # required unless PROVIDER=openai-codex
 API_KEY_VAR=OPENROUTER_API_KEY        # the variable's name, never the key
 EOF</code></pre></li>
-  <li><b>Run it</b><code>./challenge.sh my-model</code>. It copies the baseline's banks into the challenger's own volume, answers every question, scores the answers and compares them with the baseline. If some answers fail, run it again: only the failed ones are retried.</li>
+  <li><b>Run it</b><code>./challenge.sh my-model</code> (or prefix <code>SCREEN=1 SCREEN_PAID_CAP=&lt;usd&gt;</code> to run <code>screen-v1</code> early stopping first). It copies the baseline's banks into the challenger's own volume, answers every question, scores the answers (via <code>stage-labels-v2</code>; <code>stage-labels-v3</code> Jev cascade available via <code>pilot-v3</code>) and compares them with the baseline. If some answers fail, run it again: only the failed ones are retried.</li>
 </ol>
 <div class="note warn">Pay-per-token providers cost real money: a gpt-6.1-sol-class model costs about $0.25 per answer, so about $60 a run; small models can cost under $2. Estimate before you run.</div>
 

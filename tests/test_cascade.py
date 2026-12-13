@@ -63,15 +63,111 @@ def test_answer_small_state_escalates_low_choice_confidence_and_supports_custom_
     assert out2["grade"] == "correct" and out2["tier"]["grade"] == "jev" and out2["tier"]["outdated"] == "code"
 
 
-def test_pilot_agreement_and_ppi_calibrate():
-    v2 = [{"id": f"i{k}", "standalone": "yes"} for k in range(10)]
-    v3 = [{"id": f"i{k}", "standalone": "yes" if k < 9 else "no",
-           "tier": {"standalone": "claude" if k < 2 else "jev"}} for k in range(10)]
-    agr = cascade.pilot_agreement(v2, v3, ["standalone"])["standalone"]
-    assert agr["n"] == 10 and abs(agr["agreement"] - 0.90) < 1e-9
-    assert abs(agr["pabak"] - 0.80) < 1e-9
-    assert abs(agr["escalation_rate"] - 0.20) < 1e-9
+def test_claude_escalate_helpers_call_claude_and_never_copy_v2():
+    calls = []
 
-    # PPI calibration matches stats.ppi_mean cleanly.
-    ppi = cascade.ppi_calibrate([1.0, 1.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0, 0.0], [1.0] * 20 + [0.0] * 5)
-    assert ppi["n_gold"] == 5 and ppi["n_all"] == 25 and ppi["lo"] <= ppi["ppi_mean"] <= ppi["hi"]
+    class FakeClaude:
+        def call(self, prompt, schema, rubric, label=""):
+            calls.append((prompt, rubric, label))
+            return {"json": {"rationale": "r", "standalone": "no", "in_mission": "yes"}}
+
+    jev = FakeJev({"standalone": {"type": "noul", "noul": 0.50}, "in_mission": {"type": "noul", "noul": 0.96}})
+    claude = FakeClaude()
+    out = cascade.label_fact_small_state(
+        {"id": "f1", "text": "It changed.", "date": "2026-11-03"}, "mission", jev,
+        lambda ff, _s, _i: cascade.claude_escalate_fact(ff, "mission", claude, label="run1/f1"),
+    )
+    assert len(calls) == 1 and calls[0][1] == cascade.rubric_hash_v3()
+    assert out["standalone"] == "no" and out["tier"]["standalone"] == "claude"
+    assert out["in_mission"] == "yes" and out["tier"]["in_mission"] == "jev"
+
+
+def test_pilot_agreement_escalation_denominator_excludes_code_and_unpaired_and_ppi_matches_hand_math():
+    # 4 paired items: 2 tier=claude, 1 tier=jev, 1 tier=code; plus 1 unpaired v3 item (tier=jev).
+    # Model-graded paired items = 3 (2 claude + 1 jev) -> escalation_rate = 2/3, NOT 2/5!
+    v2 = [{"id": f"i{k}", "outdated": "no"} for k in range(4)]
+    v3 = [
+        {"id": "i0", "outdated": "no", "tier": {"outdated": "claude"}},
+        {"id": "i1", "outdated": "no", "tier": {"outdated": "claude"}},
+        {"id": "i2", "outdated": "no", "tier": {"outdated": "jev"}},
+        {"id": "i3", "outdated": "no", "tier": {"outdated": "code"}},
+        {"id": "unpaired", "outdated": "yes", "tier": {"outdated": "jev"}},
+    ]
+    agr = cascade.pilot_agreement(v2, v3, ["outdated"])["outdated"]
+    assert agr["n"] == 4 and agr["n_model_graded"] == 3
+    assert abs(agr["escalation_rate"] - (2 / 3)) < 1e-12
+
+    # Hand-computed PPI: surrogate_all mean = 0.60, gold mean = 0.80, surrogate_on_gold mean = 0.60
+    # -> rectifier = +0.20 -> ppi_mean = 0.60 + 0.20 = 0.80 exactly!
+    gold = [1.0, 1.0, 1.0, 1.0, 0.0]           # mean 0.80
+    surr_gold = [1.0, 1.0, 1.0, 0.0, 0.0]      # mean 0.60 -> diff mean = +0.20
+    surr_all = [1.0] * 12 + [0.0] * 8          # mean 0.60
+    ppi = cascade.ppi_calibrate(gold, surr_gold, surr_all)
+    assert abs(ppi["ppi_mean"] - 0.80) < 1e-12
+    assert abs(ppi["raw_surrogate_mean"] - 0.60) < 1e-12
+    assert ppi["lo"] < ppi["ppi_mean"] < ppi["hi"]
+
+
+def test_pilot_v3_estimate_is_read_only_and_judge_error_marks_item_missing(tmp_path):
+    import json, zipfile
+    from memdrift.build import _pilot_inputs, step_pilot_v3
+    from memdrift.judges import JudgeError
+
+    root = tmp_path / "corpus-v1"
+    for d in ("documents", "reference", "questions", "changes"):
+        (root / d).mkdir(parents=True)
+    (root / "manifest.json").write_text(json.dumps([{"bank": "b::x", "id": "d1", "path": "documents/d1.json"}]))
+    (root / "documents/d1.json").write_text(json.dumps({"bank": "b::x", "id": "d1", "date": "2026-11-01", "text": "x" * 10000}))
+    (root / "reference/d1.json").write_text(json.dumps({"bank": "b::x", "id": "d1", "nuggets": [{"id": "d1#0", "importance": "vital", "text": "n"}]}))
+    (root / "questions/confirmed.json").write_text(json.dumps([{"id": "q1", "bank": "b::x", "kind": "gold", "type": "current-state", "question": "q?", "answer": "a", "answer_nuggets": ["d1#0"], "outdated": [], "supporting_documents": ["d1"]}]))
+    (root / "changes/confirmed.json").write_text("[]")
+    (root / "live.json").write_text(json.dumps({"b::x": {"config": {}, "pages": []}}))
+    for run in ("run1", "run2"):
+        rdir = tmp_path / "baseline-v1" / run
+        (rdir / "snapshots").mkdir(parents=True)
+        (rdir / "pages-x.json").write_text(json.dumps({"pages": []}))
+        (rdir / "reflect-x.json").write_text(json.dumps({"answers": [{"id": "q1", "answer": "a"}]}))
+        for kind in ("retained", "consolidated"):
+            with zipfile.ZipFile(rdir / "snapshots" / f"x-{kind}.zip", "w") as z:
+                z.writestr("documents/d1.json", json.dumps({"id": "d1", "facts": [{"text": "f1"}, {"text": "f2"}]}))
+                z.writestr("observations.json", "[]")
+        v2f = tmp_path / "pilot-v1" / "stage-labels-v2" / "labels" / "claude" / run / "facts"
+        v2f.mkdir(parents=True)
+        (v2f / "d1-0.json").write_text(json.dumps({"labels": [
+            {"id": "d1#0", "standalone": "yes", "in_mission": "yes"},
+            {"id": "d1#1", "standalone": "yes", "in_mission": "yes"},
+        ]}))
+        v2a = tmp_path / "pilot-v1" / "stage-labels-v2" / "labels" / "claude" / run / "answer"
+        v2a.mkdir(parents=True)
+        (v2a / "q1.json").write_text(json.dumps({"labels": {"id": "q1", "grade": "correct", "outdated": "no"}}))
+
+    class FlakyJev:
+        def classify(self, state, questions, rubric, label=""):
+            if "d1#0" in label:
+                raise JudgeError("HTTP 400 bad request")
+            return {"answers": {k: ({"type": "choice", "choice": "correct", "confidence": 0.95} if q["type"] == "choice"
+                                    else {"type": "noul", "noul": 0.95}) for k, q in questions.items()}}
+
+    class FakeCtx:
+        def __init__(self):
+            self.root = root
+            self.ledger = type("L", (), {"summary": lambda self: "ok"})()
+
+        def jev(self):
+            return FlakyJev()
+
+        def claude(self):
+            return type("C", (), {"call": lambda self, *a, **kw: {"json": {"standalone": "yes", "in_mission": "yes", "grade": "correct", "outdated": "no"}}})()
+
+    ctx = FakeCtx()
+    # read_only=True must NOT create pilot-v1/sample.json!
+    _pilot_inputs(ctx, read_only=True)
+    assert not (tmp_path / "pilot-v1" / "sample.json").exists()
+
+    # JudgeError on d1#0 marks it missing and still completes and writes agreement.json!
+    step_pilot_v3(ctx)
+    agr = json.loads((tmp_path / "pilot-v1" / "stage-labels-v3" / "agreement.json").read_text())
+    assert agr["agreement"]["facts"]["standalone"]["n"] == 2  # d1#1 across run1 + run2 succeeded
+    assert "ppi" in agr and "facts.standalone" in agr["ppi"]
+    missing_file = tmp_path / "pilot-v1" / "stage-labels-v3" / "labels" / "run1" / "facts" / "d1_0.json"
+    assert json.loads(missing_file.read_text())["missing"] is True

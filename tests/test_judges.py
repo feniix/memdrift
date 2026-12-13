@@ -10,7 +10,7 @@ import pytest
 
 from memdrift.budget import BudgetStop, Ledger, estimate, gemini_cost
 from memdrift.cache import Cache
-from memdrift.judges import ClaudeJudge, GeminiJudge, JevJudge, JudgeError, OPENROUTER_SYSTEMONE_URL, TYPESAFE_URL, to_gemini_schema
+from memdrift.judges import ClaudeJudge, GeminiJudge, JevJudge, JudgeError, TYPESAFE_URL, to_gemini_schema
 
 SCHEMA = {
     "type": "object",
@@ -217,12 +217,17 @@ def test_jev_judge_defaults_to_typesafe_caches_and_records_jev_ledger(tmp_path, 
     assert calls[0][0] == TYPESAFE_URL and calls[0][1]["model"] == "jev-latest"
     assert calls[0][2]["Authorization"] == "Bearer ts-key"
     assert ledger.jev_calls == 1 and ledger.spent > 0
+    # Cached rerun succeeds even with NO API key set!
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    r3 = judge.classify({"x": 1}, qs, rubric="stage-labels-v3:test")
+    assert r3["cached"] and r3["answers"]["ok"]["noul"] == 0.97
+
     # Reopening the ledger reloads jev spend.
     reloaded = Ledger(tmp_path / "ledger.jsonl", cap_usd=0.05, on_cap=lambda s, c: None)
     assert reloaded.jev_calls == 1 and abs(reloaded.spent - ledger.spent) < 1e-12
 
 
-def test_jev_judge_falls_back_to_openrouter_and_enforces_budget_cap(tmp_path, monkeypatch):
+def test_jev_judge_never_auto_falls_back_to_openrouter_and_enforces_cap(tmp_path, monkeypatch):
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     cache = Cache(tmp_path / "cache")
@@ -234,16 +239,19 @@ def test_jev_judge_falls_back_to_openrouter_and_enforces_budget_cap(tmp_path, mo
         return {"model": "typesafe/jev-latest", "answers": {"ok": {"type": "noul", "noul": 0.9}},
                 "usage": {"input_tokens": 500, "output_tokens": 4}}
 
-    judge = JevJudge(cache, ledger, post=post, sleep=lambda s: None)
-    judge.classify({"x": 2}, {"ok": {"type": "noul"}}, rubric="v3")
-    assert urls == [(OPENROUTER_SYSTEMONE_URL, "typesafe/jev-latest", "Bearer or-key")]
+    # Default provider="typesafe" MUST fail when TYPESAFE_API_KEY is missing, even if OPENROUTER_API_KEY is set!
+    with pytest.raises(JudgeError, match="TYPESAFE_API_KEY"):
+        JevJudge(cache, ledger, post=post, sleep=lambda s: None).classify({"x": 2}, {"ok": {"type": "noul"}}, rubric="v3")
+    assert urls == []
+
+    # Explicit opt-in provider="openrouter" with explicit base_url works.
+    or_judge = JevJudge(cache, ledger, provider="openrouter", base_url="https://example.test/v1/systemone",
+                        post=post, sleep=lambda s: None)
+    or_judge.classify({"x": 2}, {"ok": {"type": "noul"}}, rubric="v3")
+    assert urls == [("https://example.test/v1/systemone", "typesafe/jev-latest", "Bearer or-key")]
 
     # Tight cap raises BudgetStop before calling post.
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-key")
     tight = Ledger(tmp_path / "tight.jsonl", cap_usd=0.0, on_cap=lambda s, c: None)
     with pytest.raises(BudgetStop):
         JevJudge(Cache(tmp_path / "c2"), tight, post=post, sleep=lambda s: None).classify({"x": 3}, {"ok": {"type": "noul"}}, "v3")
-
-    # Missing both keys raises JudgeError.
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    with pytest.raises(JudgeError, match="TYPESAFE_API_KEY"):
-        JevJudge(cache, ledger, post=post, sleep=lambda s: None).classify({"x": 4}, {"ok": {"type": "noul"}}, "v3")
