@@ -28,6 +28,13 @@ PRICES = {  # USD per 1M tokens, ai.google.dev pricing page (updated 2026-10-27)
     "gemini-4-hydrogen": {"in": 1.50, "out": 7.50},
     "gemini-3.8-flash": {"in": 0.75, "out": 3.75},  # until 2026-12-31; $1.50 / $7.50 from 2027-01-01
 }
+# TypeSafe System One (Jev): input-only billing (output tokens free per api.typesafe.ai OpenAPI spec);
+# observed rate $0.042 / 1M input tokens on jev-latest (overridable in $MEMDRIFT_HOME/prices.toml).
+JEV_INPUT_USD_PER_M = 0.042
+
+
+def jev_cost(usage: dict, price_in: float = JEV_INPUT_USD_PER_M) -> float:
+    return int(usage.get("input_tokens") or 0) / 1e6 * price_in
 
 
 def is_non_llm_trace(entry: dict) -> bool:
@@ -184,12 +191,19 @@ class Ledger:
         self.dearest = 0.0  # the most any single call has cost so far
         self.claude_calls = 0
         self.claude_equiv_usd = 0.0
+        self.jev_calls = 0
+        self.jev_usd = 0.0
         if self.path.exists():
             for line in self.path.read_text().splitlines():
                 rec = json.loads(line)
                 if rec["kind"] == "gemini":
                     self.spent += rec["usd"]
                     self.dearest = max(self.dearest, rec["usd"])
+                elif rec["kind"] == "jev":
+                    self.spent += rec["usd"]
+                    self.dearest = max(self.dearest, rec["usd"])
+                    self.jev_calls += 1
+                    self.jev_usd += rec["usd"]
                 elif rec["kind"] == "claude":
                     self.claude_calls += 1
                     self.claude_equiv_usd += rec.get("equiv_usd", 0.0)
@@ -224,6 +238,16 @@ class Ledger:
             self._append({"kind": "gemini", "model": model, "usd": usd, "usage": usage, "label": label})
         return usd
 
+    def record_jev(self, model: str, usage: dict, label: str = "", price_in: float = JEV_INPUT_USD_PER_M) -> float:
+        usd = jev_cost(usage, price_in)
+        with self.lock:
+            self.spent += usd
+            self.dearest = max(self.dearest, usd)
+            self.jev_calls += 1
+            self.jev_usd += usd
+            self._append({"kind": "jev", "model": model, "usd": usd, "usage": usage, "label": label})
+        return usd
+
     def record_claude(self, model: str, equiv_usd: float = 0.0, label: str = "") -> None:
         with self.lock:
             self.claude_calls += 1
@@ -237,4 +261,8 @@ class Ledger:
             f.write(json.dumps(rec) + "\n")
 
     def summary(self) -> str:
-        return f"Gemini ${self.spent:.2f} of ${self.cap:.2f} cap; Claude {self.claude_calls} calls"
+        parts = [f"API ${self.spent:.2f} of ${self.cap:.2f} cap"]
+        if self.jev_calls:
+            parts.append(f"Jev {self.jev_calls} calls (${self.jev_usd:.4f})")
+        parts.append(f"Claude {self.claude_calls} calls")
+        return "; ".join(parts)

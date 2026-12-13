@@ -22,10 +22,12 @@ import urllib.error
 import urllib.request
 from typing import Callable
 
-from .budget import Ledger, gemini_cost
+from .budget import JEV_INPUT_USD_PER_M, Ledger, gemini_cost, jev_cost
 from .cache import Cache, digest
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+TYPESAFE_URL = "https://api.typesafe.ai/v1/systemone"
+OPENROUTER_SYSTEMONE_URL = "https://openrouter.ai/api/v1/systemone"
 RETRY_HTTP = (429, 500, 502, 503, 504)
 
 
@@ -214,3 +216,73 @@ class ClaudeJudge:
             if attempt < self.tries - 1:
                 self.sleep(2 ** attempt * 5)
         raise JudgeError(f"claude failed after {self.tries} tries: {last}")
+
+
+class JevJudge:
+    """TypeSafe System One (Jev) classifier client for the stage-labels-v3 cascade (ADR 0003).
+
+    Defaults to the direct TypeSafe API (`TYPESAFE_API_KEY`, `api.typesafe.ai/v1/systemone`) with
+    an optional OpenRouter fallback (`OPENROUTER_API_KEY`, `openrouter.ai/api/v1/systemone`).
+    Every call goes through the atomic call cache and the spend ledger (`kind="jev"`)."""
+
+    name = "jev"
+
+    def __init__(self, cache: Cache, ledger: Ledger, model: str | None = None, *, provider: str = "auto",
+                 base_url: str | None = None, expected_usd: float = 0.001, price_in: float = JEV_INPUT_USD_PER_M,
+                 tries: int = 5, timeout: float = 60,
+                 post: Callable[[str, dict, dict, float], dict] = _http_post, sleep: Callable[[float], None] = time.sleep):
+        self.cache, self.ledger = cache, ledger
+        self.model_override, self.provider, self.base_url = model, provider, base_url
+        self.expected_usd, self.price_in = expected_usd, price_in
+        self.tries, self.timeout = tries, timeout
+        self.post, self.sleep = post, sleep
+
+    def _endpoint(self) -> tuple[str, str, str]:
+        """Resolve `(url, api_key, model)` — direct TypeSafe default, OpenRouter fallback."""
+        ts_key = os.environ.get("TYPESAFE_API_KEY")
+        or_key = os.environ.get("OPENROUTER_API_KEY")
+        use_or = self.provider == "openrouter" or (self.provider == "auto" and not ts_key and bool(or_key))
+        if use_or:
+            if not or_key:
+                raise JudgeError("OPENROUTER_API_KEY is not set")
+            return (self.base_url or OPENROUTER_SYSTEMONE_URL, or_key, self.model_override or "typesafe/jev-latest")
+        if not ts_key:
+            raise JudgeError("TYPESAFE_API_KEY (or OPENROUTER_API_KEY for fallback) is not set")
+        return (self.base_url or TYPESAFE_URL, ts_key, self.model_override or "jev-latest")
+
+    def key(self, state, questions: dict, rubric: str, model: str) -> str:
+        return digest({"judge": self.name, "model": model, "rubric": rubric, "state": state, "questions": questions})
+
+    def classify(self, state, questions: dict, rubric: str, label: str = "") -> dict:
+        url, api_key, model = self._endpoint()
+        key = self.key(state, questions, rubric, model)
+        hit = self.cache.get(key)
+        if hit is not None:
+            return {**hit, "cached": True}
+        body = {"model": model, "state": state, "questions": questions}
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+        last = None
+        for attempt in range(self.tries):
+            held = self.ledger.reserve(self.expected_usd)
+            try:
+                try:
+                    with _slots("jev", 12):
+                        r = self.post(url, body, headers, self.timeout)
+                    usage = r.get("usage") or {}
+                    self.ledger.record_jev(r.get("model") or model, usage, label, price_in=self.price_in)
+                finally:
+                    self.ledger.release(held)
+                answers = r["answers"]
+                rec = {"answers": answers, "usage": usage, "model": r.get("model") or model,
+                       "cost_usd": jev_cost(usage, self.price_in)}
+                self.cache.put(key, rec)
+                return {**rec, "cached": False}
+            except urllib.error.HTTPError as e:
+                last = f"HTTP {e.code}: {e.read()[:300]!r}"
+                if e.code not in RETRY_HTTP:
+                    break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError) as e:
+                last = f"{type(e).__name__}: {e}"
+            if attempt < self.tries - 1:
+                self.sleep(2 ** attempt * 2)
+        raise JudgeError(f"jev failed after {self.tries} tries: {last}")

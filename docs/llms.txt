@@ -87,13 +87,16 @@ $B noise                                    # -> $MEMDRIFT_HOME/score/score-v1/<
 Write `challengers/NAME.conf`:
 
 ```bash
-MODE=reflect                  # reflect: answer on a copy of the baseline's banks (~45 min); all: full replay (hours)
-MODEL=provider/model-id
+MODE=reflect                  # reflect (~45 min), recall (zero-LLM embedder/reranker IR), or all (end-to-end replay, hours)
+MODEL=provider/model-id       # omitted for MODE=recall
 PROVIDER=openrouter           # any Hindsight provider: openai, openrouter, minimax, gemini, openai-codex, ...
-BASE_URL=https://openrouter.ai/api/v1   # required unless PROVIDER=openai-codex
+BASE_URL=https://openrouter.ai/api/v1   # required unless PROVIDER=openai-codex or MODE=recall
 API_KEY_VAR=OPENROUTER_API_KEY          # name of the env var holding the key
-# EXTRA_BODY='{"thinking":{"type":"adaptive"}}'   # optional, single-quoted JSON
+# INPUT_USD=0.30; CACHED_USD=0.05; OUTPUT_USD=1.20  # optional per-1M-token prices for compare.md USD & screen-estimate
+# EXTRA_BODY='{"thinking":{"type":"adaptive"}}'     # optional, single-quoted JSON
 ```
+
+Optional tiered screening: `SCREEN=1 SCREEN_PAID_CAP=<usd> ./challenge.sh NAME` runs `screen-v1` first (after `screen-select --apply` has been approved) and stops early if rejected (Holm-corrected one-sided paired test, deterministic Recall gate, or failed-answer gate). A Screen can only reject, never recommend. For `stage-labels-v3`, run `$B pilot-v3 --estimate` then `--cap N` (uses `TYPESAFE_API_KEY` or `OPENROUTER_API_KEY` for Jev).
 
 Then run `./challenge.sh NAME`. If some answers fail, rerun the same command (only the failed ones are retried). If they fail again because the model breaks Hindsight's response schema, `ALLOW_FAILED=1 ./challenge.sh NAME` scores them as empty answers; tell the user how many.
 

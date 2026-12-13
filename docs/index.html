@@ -132,7 +132,7 @@ export GEMINI_API_KEY=...</code></pre></li>
 <p class="lede">Once. Hours per run; run them in the background. Rerunning resumes.</p>
 <ol class="steps">
   <li><b>Freeze the source's settings</b><code>$B freeze-live</code> records each bank's config and knowledge pages (read-only).</li>
-  <li><b>Replay twice</b>Each run gets its own Docker volume and replays every document in date order: retain, consolidate, refresh pages, answer questions, with a snapshot after each stage.<span class="tag long">hours</span>
+  <li><b>Replay twice</b>Each run gets its own Docker volume and replays every document in date order across the pipeline stages (retain, consolidation, refresh, reflect — plus isolated zero-LLM recall via archived snapshots), archiving <code>/llm-requests</code> traces and a snapshot after each stage.<span class="tag long">hours</span>
 <pre><code>./replay.sh run1 big-bank small-a,small-b   # lanes run in parallel
 ./replay.sh run2 big-bank small-a,small-b</code></pre></li>
 </ol>
@@ -150,7 +150,7 @@ export GEMINI_API_KEY=...</code></pre></li>
 <ol class="steps">
   <li><b>Write a challenger</b>
 <pre><code>cat &gt; challengers/my-model.conf &lt;&lt;'EOF'
-MODE=reflect                          # or: all (full replay of every stage, hours)
+MODE=reflect                          # or: recall (zero-LLM embedder/reranker IR) | all (end-to-end replay, hours)
 MODEL=vendor/model-id
 PROVIDER=openrouter                   # any Hindsight provider
 BASE_URL=https://openrouter.ai/api/v1 # required unless PROVIDER=openai-codex

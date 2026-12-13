@@ -10,7 +10,7 @@ import pytest
 
 from memdrift.budget import BudgetStop, Ledger, estimate, gemini_cost
 from memdrift.cache import Cache
-from memdrift.judges import ClaudeJudge, GeminiJudge, JudgeError, to_gemini_schema
+from memdrift.judges import ClaudeJudge, GeminiJudge, JevJudge, JudgeError, OPENROUTER_SYSTEMONE_URL, TYPESAFE_URL, to_gemini_schema
 
 SCHEMA = {
     "type": "object",
@@ -195,3 +195,55 @@ def test_claude_sessions_at_once_are_limited(env, monkeypatch):
     with ThreadPoolExecutor(8) as ex:
         list(ex.map(lambda i: judge.call(f"p{i}", SCHEMA, "r"), range(8)))
     assert peak[0] == 2
+
+
+def test_jev_judge_defaults_to_typesafe_caches_and_records_jev_ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-key")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    cache = Cache(tmp_path / "cache")
+    ledger = Ledger(tmp_path / "ledger.jsonl", cap_usd=0.05, on_cap=lambda s, c: None)
+    calls = []
+
+    def post(url, body, headers, timeout):
+        calls.append((url, body, headers))
+        return {"model": "jev-latest", "answers": {"ok": {"type": "noul", "noul": 0.97}},
+                "usage": {"input_tokens": 1000, "output_tokens": 8}}
+
+    judge = JevJudge(cache, ledger, post=post, sleep=lambda s: None)
+    qs = {"ok": {"type": "noul", "instructions": "is it ok?"}}
+    r1 = judge.classify({"x": 1}, qs, rubric="stage-labels-v3:test")
+    r2 = judge.classify({"x": 1}, qs, rubric="stage-labels-v3:test")
+    assert not r1["cached"] and r2["cached"] and len(calls) == 1
+    assert calls[0][0] == TYPESAFE_URL and calls[0][1]["model"] == "jev-latest"
+    assert calls[0][2]["Authorization"] == "Bearer ts-key"
+    assert ledger.jev_calls == 1 and ledger.spent > 0
+    # Reopening the ledger reloads jev spend.
+    reloaded = Ledger(tmp_path / "ledger.jsonl", cap_usd=0.05, on_cap=lambda s, c: None)
+    assert reloaded.jev_calls == 1 and abs(reloaded.spent - ledger.spent) < 1e-12
+
+
+def test_jev_judge_falls_back_to_openrouter_and_enforces_budget_cap(tmp_path, monkeypatch):
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    cache = Cache(tmp_path / "cache")
+    ledger = Ledger(tmp_path / "ledger.jsonl", cap_usd=0.05, on_cap=lambda s, c: None)
+    urls = []
+
+    def post(url, body, headers, timeout):
+        urls.append((url, body["model"], headers["Authorization"]))
+        return {"model": "typesafe/jev-latest", "answers": {"ok": {"type": "noul", "noul": 0.9}},
+                "usage": {"input_tokens": 500, "output_tokens": 4}}
+
+    judge = JevJudge(cache, ledger, post=post, sleep=lambda s: None)
+    judge.classify({"x": 2}, {"ok": {"type": "noul"}}, rubric="v3")
+    assert urls == [(OPENROUTER_SYSTEMONE_URL, "typesafe/jev-latest", "Bearer or-key")]
+
+    # Tight cap raises BudgetStop before calling post.
+    tight = Ledger(tmp_path / "tight.jsonl", cap_usd=0.0, on_cap=lambda s, c: None)
+    with pytest.raises(BudgetStop):
+        JevJudge(Cache(tmp_path / "c2"), tight, post=post, sleep=lambda s: None).classify({"x": 3}, {"ok": {"type": "noul"}}, "v3")
+
+    # Missing both keys raises JudgeError.
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with pytest.raises(JudgeError, match="TYPESAFE_API_KEY"):
+        JevJudge(cache, ledger, post=post, sleep=lambda s: None).classify({"x": 4}, {"ok": {"type": "noul"}}, "v3")

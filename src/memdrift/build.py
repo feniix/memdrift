@@ -37,6 +37,7 @@ Baseline (phase 2), on the hindsight-bench container (replay.sh starts it):
 Rubric pilot (phase 3, paid): 6 documents, 6 questions and 3 pages of both baseline runs, labelled by
 Gemini and by Claude, then compared
   pilot             -> ../pilot-v1/sample.json, labels/, agreement.json, disagreements.md
+  pilot-v3          paid (Jev + Claude escalation): run stage-labels-v3 cascade on the pilot vs stage-labels-v2 -> ../pilot-v1/stage-labels-v3/
 Noise floor (phase 5, Claude on the subscription, no Gemini):
   score             label every unit of baseline run1 and run2 with the frozen rubric -> ../score-v1/<rubric>/labels/claude/
   noise             measures per unit and run, run1-vs-run2 differences -> ../score-v1/<rubric>/noise.{json,md}
@@ -68,12 +69,12 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import audit, budget, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, screen, stats
+from . import audit, budget, cascade, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, screen, stats
 from .approvals import from_labels, to_label_items
 from .budget import Estimate, Ledger, gemini_cost
 from .cache import Cache, write_atomic
 from .hindsight import HindsightClient
-from .judges import ClaudeJudge, GeminiJudge, JudgeError
+from .judges import ClaudeJudge, GeminiJudge, JevJudge, JudgeError
 from .runner import BudgetGateError, gate
 
 MEMDRIFT_HOME = Path(os.environ.get("MEMDRIFT_HOME", Path.home() / ".local/state/memdrift")).expanduser()
@@ -141,6 +142,9 @@ class Ctx:
 
     def claude(self):
         return ClaudeJudge(Cache(self.root / "cache"), self.ledger)
+
+    def jev(self):
+        return JevJudge(Cache(self.root / "cache"), self.ledger)
 
 
 def _cost(tokens_in: float, tokens_out: float, model: str = "gemini-4-neon") -> float:
@@ -236,6 +240,12 @@ def estimate(ctx: Ctx, step: str) -> Estimate:
         jobs = pilot_jobs(ctx)
         tin = sum(j["chars"] / 4 + 1200 for j in jobs)
         return Estimate(len(jobs), _cost(tin, sum(OUT_TOKENS[j["stage"]] for j in jobs)), len(jobs))
+    if step == "pilot-v3":
+        I = _pilot_inputs(ctx)
+        # Rough estimate: ~40 facts + ~15 obs + 6 answers x 2 runs -> ~120 Jev calls (~$0.01) + ~25% Claude escalations
+        n_jev = (len(I["sample"]["documents"]) * 55 + len(I["sample"]["questions"])) * len(PILOT_RUNS)
+        usd = budget.jev_cost({"input_tokens": n_jev * 500})
+        return Estimate(n_jev, max(0.01, round(usd, 4)), max(1, n_jev // 4))
     raise SystemExit(f"no estimate for {step}")
 
 
@@ -1103,6 +1113,69 @@ def step_pilot(ctx: Ctx) -> None:
     print(ctx.ledger.summary())
 
 
+def step_pilot_v3(ctx: Ctx) -> None:
+    """Run the `stage-labels-v3` 3-tier cascade (Code -> Jev -> Claude escalation) on the frozen
+    pilot sample and measure agreement (kappa, PABAK, escalation rate) against `stage-labels-v2`."""
+    I = _pilot_inputs(ctx)
+    v2_claude = ctx.root.parent / "pilot-v1" / labels.RUBRIC_VERSION / "labels" / "claude"
+    if not v2_claude.is_dir():
+        raise SystemExit(f"missing stage-labels-v2 pilot labels under {v2_claude}; run `pilot` first")
+    out = ctx.root.parent / "pilot-v1" / cascade.RUBRIC_VERSION_V3
+    jev = ctx.jev()
+    nug = {n["id"]: n for r in I["refs"].values() for n in r["nuggets"]}
+
+    v2_facts, v3_facts = [], []
+    v2_answers, v3_answers = [], []
+    for run in PILOT_RUNS:
+        for f in sorted((v2_claude / run / "facts").glob("*.json")):
+            for row in load(f)["labels"]:
+                if not row.get("missing"):
+                    v2_facts.append({**row, "id": f"{run}|{row['id']}"})
+        snaps: dict = {}
+        for bank, did in I["sample"]["documents"]:
+            if bank not in snaps:
+                snaps[bank] = pilot.snapshot(I["base"] / run / "snapshots" / f"{pilot.short(bank)}-retained.zip")
+            m = _mission(I["live"][bank]["config"], I["docs"][(bank, did)].get("strategy"))
+            mission = "\n".join(x for x in (m[0], m[2]) if x)
+            v2_by_id = {x["id"]: x for x in v2_facts}
+            for fact in snaps[bank]["documents"].get(did, []):
+                fid = f"{run}|{fact['id']}"
+                fb = lambda f_, st, im, k=fid: v2_by_id.get(k, {})
+                got = cascade.label_fact_small_state(fact, mission, jev, fb, label=f"{run}/facts/{fact['id']}")
+                v3_facts.append({**got, "id": fid})
+        for f in sorted((v2_claude / run / "answer").glob("*.json")):
+            a_v2 = load(f)["labels"]
+            qid = a_v2["id"]
+            q = I["questions"][qid]
+            sb = pilot.short(q["bank"])
+            ans_row = next(a for a in load(I["base"] / run / f"reflect-{sb}.json")["answers"] if a["id"] == qid)
+            ns = [nug[x] for x in q.get("answer_nuggets", []) if x in nug]
+            old = [nug[x] for x in q.get("outdated", []) if x in nug]
+            aid = f"{run}/answer/{qid}"
+            v2_answers.append({**a_v2, "id": aid})
+            fb_a = lambda q_, a_, eg, eo, ref=a_v2: ref
+            got_a = cascade.label_answer_small_state(q, ans_row.get("answer") or "", ns, old, jev, fb_a, label=aid)
+            v3_answers.append({**got_a, "id": aid})
+
+    agr = {
+        "facts": cascade.pilot_agreement(v2_facts, v3_facts, ["standalone", "in_mission"]),
+        "answer": cascade.pilot_agreement(v2_answers, v3_answers, ["grade", "outdated"]),
+    }
+    save(out / "agreement.json", {"rubric": cascade.rubric_hash_v3(), "against": labels.rubric_hash(), "agreement": agr})
+    lines = [f"# Pilot v3 agreement: {cascade.rubric_hash_v3()} vs {labels.rubric_hash()}", ""]
+    for st, fs in agr.items():
+        for field, r in fs.items():
+            if r.get("n"):
+                k = "n/a" if r["kappa"] is None else f"{r['kappa']:.2f}"
+                lines.append(
+                    f"- {st}.{field}: n={r['n']}, agreement {r['agreement']:.0%}, PABAK {r['pabak']:.2f}, "
+                    f"kappa {k}, escalated {r['escalation_rate']:.0%}"
+                )
+    write_atomic(out / "agreement.md", "\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print(ctx.ledger.summary())
+
+
 SPOT_LABELS = [("facts", "support", 5), ("facts", "missed_change", 3), ("facts", "in_mission", 3), ("facts", "matches", 4),
                ("observations", "attribution", 7), ("observations", "outdated", 3), ("nugget_recall", "present", 3),
                ("answer_nugget", "present", 2)]
@@ -1676,7 +1749,7 @@ def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mi
 
 # --------------------------------------------------------------------------------------- main
 
-PAID = {"pilot": step_pilot, "propose": step_propose, "reference": step_reference, "questions": step_questions, "probes": step_probes}
+PAID = {"pilot": step_pilot, "pilot-v3": step_pilot_v3, "propose": step_propose, "reference": step_reference, "questions": step_questions, "probes": step_probes}
 
 
 def main(argv=None) -> None:

@@ -18,17 +18,23 @@ state, misses a change, or merges two states into one.
    probe documents that change a known state). LLM drafters write, a second model reviews, and a
    small human spot check calibrates the judges.
 2. **Baseline.** It replays the corpus in date order into a throwaway Hindsight container, twice,
-   and archives every stage: facts after retain, observations after consolidation, answers from
-   reflect, and knowledge pages.
-3. **Scoring.** An LLM judge labels every unit with a frozen rubric. Two baseline runs give the
-   **noise floor**, the smallest difference the benchmark can detect.
+   and archives every stage (`retain`, `recall`, `consolidation`, `refresh`, `reflect`) plus
+   `/llm-requests` trace summaries.
+3. **Scoring.** An LLM judge (or the versioned `stage-labels-v3` 3-tier `Code → Jev → ClaudeJudge`
+   cascade, PPI-calibrated) labels every unit with a frozen rubric, while `recall` is scored
+   deterministically with `pytrec_eval`-aligned IR metrics. Two baseline runs give the **noise
+   floor**, the smallest difference the benchmark can detect.
 4. **Challengers.** A challenger is one config file. `challenge.sh NAME` runs it against the
-   archived baseline (reflect-only on a copy of the baseline's banks, or a full replay) and writes
-   a paired comparison: permutation test, Holm correction, with the noise floor next to each
+   archived baseline (`MODE=reflect` on a copy of baseline banks, `MODE=recall` zero-LLM on
+   archived consolidated snapshots, or `MODE=all` end-to-end replay — optionally fronted by
+   `SCREEN=1` `screen-v1` early stopping) and writes a paired comparison: permutation test, Holm
+   correction, USD / quality-per-dollar, failure attribution, and the noise floor next to each
    measure.
 
-The design is in [DESIGN.md](DESIGN.md), the terms in [GLOSSARY.md](GLOSSARY.md), and the reason
-for the archived baseline in [ADR 0001](docs/adr/0001-archived-baseline-isolated-stages.md).
+The design is in [DESIGN.md](DESIGN.md), the terms in [GLOSSARY.md](GLOSSARY.md), and the
+architectural decisions in [ADR 0001](docs/adr/0001-archived-baseline-isolated-stages.md),
+[ADR 0002](docs/adr/0002-recall-stage-zero-llm-isolation.md), and
+[ADR 0003](docs/adr/0003-low-cost-evaluation-architecture.md).
 
 ## Requirements
 
@@ -91,9 +97,11 @@ run, and never touches any other container.
 |---|---|
 | `build.py` | The pipeline: corpus, replay, labelling, scoring, noise floor, challengers. |
 | `replay.py` | Date-ordered replay into the bench, with snapshots per stage; resumes and saves after every answer. |
-| `judges.py` | `GeminiJudge` (Gemini API) and `ClaudeJudge` (headless `claude -p` with hooks, tools, MCP servers and session persistence disabled, so judging never becomes memory). |
-| `labels.py` | The rubric and per-stage labelling. |
-| `measures.py` | Per-unit measures and the paired challenger comparison. |
+| `judges.py` | `GeminiJudge` (Gemini API), `JevJudge` (TypeSafe System One direct API with OpenRouter fallback), and `ClaudeJudge` (headless `claude -p` with hooks, tools, MCP servers and session persistence disabled, so judging never becomes memory). |
+| `labels.py` | The frozen `stage-labels-v2` rubric and per-stage labelling. |
+| `cascade.py` | The versioned `stage-labels-v3` 3-tier scoring cascade (`Code → Jev → ClaudeJudge`, PPI-calibrated) and pilot agreement reporting. |
+| `screen.py` | Versioned `screen-v1` stratified selection and Holm-corrected early-stop evaluation. |
+| `measures.py` | Per-unit measures, deterministic Recall IR metrics, retrieval-vs-reasoning attribution, and the paired challenger comparison. |
 | `stats.py` | Wilson and Beta intervals, sign and paired permutation tests, cluster bootstrap, TOST, Holm, κ and π, prediction-powered mean. |
 | `budget.py` | Cost estimate and append-only ledger; asks before crossing a spend cap. |
 | `labelpage.py` | Local-only blind labelling page for the human spot check. |
