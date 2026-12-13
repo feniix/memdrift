@@ -11,7 +11,7 @@ This file tells a coding agent how to run memdrift for a user from start to fini
 
 ## Rules for agents
 
-1. **Money.** Steps marked PAID call the Gemini API. Always run them first with `--estimate`, show the user the estimate, and ask the user for a cap in US dollars. Only then run the step with `--cap USD`. Never pick a cap yourself. If a run reaches the cap, ask the user before stopping or raising it. Challengers on pay-per-token providers (OpenRouter, etc.) cost money too: estimate first (gpt-6.1-sol-class models cost about $0.25 per reflect answer, 237 answers per run), ask for a cap, and watch the provider's usage while it runs.
+1. **Money.** Steps marked PAID call metered APIs (Gemini for corpus building; TypeSafe Jev for `pilot-v3`). Always run them first with `--estimate`, show the user the estimate, and ask the user for a cap in US dollars. Only then run the step with `--cap USD`. Never pick a cap yourself. If a run reaches the cap, ask the user before stopping or raising it. Challengers on pay-per-token providers (OpenRouter, etc.) cost money too: estimate first (`screen-estimate` for `SCREEN=1` runs, or gpt-6.1-sol-class models at about $0.25 per reflect answer, 237 answers per run), ask for a cap, and watch the provider's usage while it runs.
 2. **Secrets.** Never print, log, or commit API keys. Keys go in environment variables; challenger configs name the variable (`API_KEY_VAR`), never the key.
 3. **Bank content stays private.** All outputs are written under `$MEMDRIFT_HOME`, outside the repository. Never copy them into the repository, an issue, a gist, or any external service.
 4. **Read-only source.** The source Hindsight server (`MEMDRIFT_SOURCE_URL`) is only read. Never retain into it, delete from it, or change its config.
@@ -87,17 +87,20 @@ $B noise                                    # -> $MEMDRIFT_HOME/score/score-v1/<
 Write `challengers/NAME.conf`:
 
 ```bash
-MODE=reflect                  # reflect: answer on a copy of the baseline's banks (~45 min); all: full replay (hours)
-MODEL=provider/model-id
+MODE=reflect                  # reflect (~45 min), recall (zero-LLM embedder/reranker IR), or all (end-to-end replay, hours)
+MODEL=provider/model-id       # omitted for MODE=recall
 PROVIDER=openrouter           # any Hindsight provider: openai, openrouter, minimax, gemini, openai-codex, ...
-BASE_URL=https://openrouter.ai/api/v1   # required unless PROVIDER=openai-codex
+BASE_URL=https://openrouter.ai/api/v1   # required unless PROVIDER=openai-codex or MODE=recall
 API_KEY_VAR=OPENROUTER_API_KEY          # name of the env var holding the key
-# EXTRA_BODY='{"thinking":{"type":"adaptive"}}'   # optional, single-quoted JSON
+# INPUT_USD=0.30; CACHED_USD=0.05; OUTPUT_USD=1.20  # optional per-1M-token prices for compare.md USD & screen-estimate
+# EXTRA_BODY='{"thinking":{"type":"adaptive"}}'     # optional, single-quoted JSON
 ```
+
+Optional tiered screening: `SCREEN=1 SCREEN_PAID_CAP=<usd> ./challenge.sh NAME` runs `screen-v1` first (after `screen-select --apply` has been approved) and stops early if rejected (Holm-corrected one-sided paired test, deterministic Recall gate, or failed-answer gate). A Screen can only reject, never recommend. For `stage-labels-v3` (**pilot-only**; `score` wiring deferred pending an approved pilot), run `$B pilot-v3 --estimate` then `--cap N` (CLI requires `TYPESAFE_API_KEY`; OpenRouter is explicit client opt-in only).
 
 Then run `./challenge.sh NAME`. If some answers fail, rerun the same command (only the failed ones are retried). If they fail again because the model breaks Hindsight's response schema, `ALLOW_FAILED=1 ./challenge.sh NAME` scores them as empty answers; tell the user how many.
 
-Read `$MEMDRIFT_HOME/score/challengers/NAME/score/<rubric>/compare.md`. Each measure has baseline, challenger, diff, Holm-corrected p, the noise floor's detectable effect, and a verdict: better, worse, n.s. (not significant), or count. Lower is better for not_attempted, hallucination, missed_change, untimed_state, outdated_claims, wrong_merge, contradicted. Summarise for the user: the verdict on answer accuracy (`answer.strict`) first, then any significant measure, then failures, latency and cost. A difference smaller than the detectable effect is not evidence of a change.
+Read `$MEMDRIFT_HOME/score/challengers/NAME/score/<rubric>/compare.md`. Each measure has baseline, challenger, diff, Holm-corrected p, the noise floor's detectable effect, and a verdict: better, worse, n.s. (not significant), or count. When `/llm-requests` traces are archived (and prices are configured in `.conf` or `$MEMDRIFT_HOME/prices.toml`), `compare.md` also reports per-stage token counts, USD, Δ USD, quality-per-dollar, and retrieval-vs-reasoning failure attribution. Lower is better for not_attempted, hallucination, missed_change, untimed_state, outdated_claims, wrong_merge, contradicted. Summarise for the user: the verdict on answer accuracy (`answer.strict`) first, then any significant measure, then failures, latency and cost. A difference smaller than the detectable effect is not evidence of a change.
 
 ## Troubleshooting
 

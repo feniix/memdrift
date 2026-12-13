@@ -22,10 +22,11 @@ import urllib.error
 import urllib.request
 from typing import Callable
 
-from .budget import Ledger, gemini_cost
+from .budget import JEV_INPUT_USD_PER_M, Ledger, gemini_cost, jev_cost
 from .cache import Cache, digest
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+TYPESAFE_URL = "https://api.typesafe.ai/v1/systemone"
 RETRY_HTTP = (429, 500, 502, 503, 504)
 
 
@@ -214,3 +215,115 @@ class ClaudeJudge:
             if attempt < self.tries - 1:
                 self.sleep(2 ** attempt * 5)
         raise JudgeError(f"claude failed after {self.tries} tries: {last}")
+
+
+def _is_num(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _validate_jev_answers(questions: dict, answers) -> dict:
+    """Validate nested Jev answers before caching so malformed replies raise JudgeError, never poisoning cache."""
+    if not isinstance(answers, dict):
+        raise ValueError("answers is not a dict")
+    for qid, q in questions.items():
+        if qid not in answers or not isinstance(answers[qid], dict):
+            raise ValueError(f"missing or invalid answer for {qid!r}")
+        ans = answers[qid]
+        qtype = q.get("type")
+        if qtype == "noul":
+            if not _is_num(ans.get("noul")) or not (0.0 <= float(ans["noul"]) <= 1.0):
+                raise ValueError(f"invalid noul value for {qid!r}: {ans.get('noul')!r}")
+        elif qtype == "choice":
+            criteria = q.get("criteria") or {}
+            if not isinstance(ans.get("choice"), str) or (criteria and ans["choice"] not in criteria):
+                raise ValueError(f"invalid choice for {qid!r}: {ans.get('choice')!r}")
+            if not _is_num(ans.get("confidence")):
+                raise ValueError(f"invalid confidence for {qid!r}: {ans.get('confidence')!r}")
+        elif qtype == "score":
+            if not _is_num(ans.get("score")):
+                raise ValueError(f"invalid score for {qid!r}: {ans.get('score')!r}")
+    return answers
+
+
+class JevJudge:
+    """TypeSafe System One (Jev) classifier client for the stage-labels-v3 cascade (ADR 0003).
+
+    Defaults strictly to the direct TypeSafe API (`TYPESAFE_API_KEY`, `api.typesafe.ai/v1/systemone`).
+    OpenRouter is explicit opt-in only (`provider="openrouter"` with `base_url` or
+    `OPENROUTER_SYSTEMONE_URL`) so an unconfigured TypeSafe key never silently bills another project's
+    OpenRouter budget. Cache lookup runs before credential resolution so cached reruns need no key."""
+
+    name = "jev"
+
+    def __init__(self, cache: Cache, ledger: Ledger, model: str = "jev-latest", *, provider: str = "typesafe",
+                 base_url: str | None = None, expected_usd: float = 0.001, price_in: float = JEV_INPUT_USD_PER_M,
+                 tries: int = 5, timeout: float = 60,
+                 post: Callable[[str, dict, dict, float], dict] = _http_post, sleep: Callable[[float], None] = time.sleep):
+        if provider not in ("typesafe", "openrouter"):
+            raise ValueError(f"unsupported JevJudge provider {provider!r}; expected 'typesafe' or 'openrouter'")
+        self.cache, self.ledger = cache, ledger
+        self.model, self.provider, self.base_url = model, provider, base_url
+        self.expected_usd, self.price_in = expected_usd, price_in
+        self.tries, self.timeout = tries, timeout
+        self.post, self.sleep = post, sleep
+
+    def _endpoint(self) -> tuple[str, str, str]:
+        """Resolve `(url, api_key, wire_model)`. Never auto-selects OpenRouter."""
+        if self.provider == "openrouter":
+            or_key = os.environ.get("OPENROUTER_API_KEY")
+            if not or_key:
+                raise JudgeError("OPENROUTER_API_KEY is not set (explicit provider='openrouter')")
+            url = self.base_url or os.environ.get("OPENROUTER_SYSTEMONE_URL")
+            if not url:
+                raise JudgeError("provider='openrouter' requires an explicit base_url or OPENROUTER_SYSTEMONE_URL")
+            wire_model = self.model if "/" in self.model else f"typesafe/{self.model}"
+            return (url, or_key, wire_model)
+        ts_key = os.environ.get("TYPESAFE_API_KEY")
+        if not ts_key:
+            raise JudgeError("TYPESAFE_API_KEY is not set")
+        return (self.base_url or TYPESAFE_URL, ts_key, self.model)
+
+    def key(self, state, questions: dict, rubric: str) -> str:
+        canonical_model = self.model.rsplit("/", 1)[-1]
+        return digest({"judge": self.name, "model": canonical_model, "rubric": rubric, "state": state, "questions": questions})
+
+    def classify(self, state, questions: dict, rubric: str, label: str = "") -> dict:
+        key = self.key(state, questions, rubric)
+        hit = self.cache.get(key)
+        if hit is not None:
+            return {**hit, "cached": True}
+        url, api_key, wire_model = self._endpoint()
+        body = {"model": wire_model, "state": state, "questions": questions}
+        headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
+        # Conservative pre-send bound (~2 chars/token) so large inputs cannot bypass cap_usd.
+        est_input_tokens = max(1, len(json.dumps(body, ensure_ascii=False)) // 2)
+        reserve_usd = max(self.expected_usd, jev_cost({"input_tokens": est_input_tokens}, self.price_in))
+        last = None
+        for attempt in range(self.tries):
+            held = self.ledger.reserve(reserve_usd)
+            try:
+                try:
+                    with _slots("jev", 12):
+                        r = self.post(url, body, headers, self.timeout)
+                    raw_usage = r.get("usage")
+                    if isinstance(raw_usage, dict) and isinstance(raw_usage.get("input_tokens"), int) and raw_usage["input_tokens"] > 0:
+                        usage = raw_usage
+                    else:
+                        # Conservative billing when provider omits usage (never silently bill $0).
+                        usage = {"input_tokens": est_input_tokens, "output_tokens": 0, "estimated": True}
+                    cost_usd = self.ledger.record_jev(r.get("model") or wire_model, usage, label, price_in=self.price_in)
+                finally:
+                    self.ledger.release(held)
+                answers = _validate_jev_answers(questions, r.get("answers"))
+                rec = {"answers": answers, "usage": usage, "model": r.get("model") or wire_model, "cost_usd": cost_usd}
+                self.cache.put(key, rec)
+                return {**rec, "cached": False}
+            except urllib.error.HTTPError as e:
+                last = f"HTTP {e.code}: {e.read()[:300]!r}"
+                if e.code not in RETRY_HTTP:
+                    break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
+                last = f"{type(e).__name__}: {e}"
+            if attempt < self.tries - 1:
+                self.sleep(2 ** attempt * 2)
+        raise JudgeError(f"jev failed after {self.tries} tries: {last}")

@@ -132,7 +132,7 @@ export GEMINI_API_KEY=...</code></pre></li>
 <p class="lede">Once. Hours per run; run them in the background. Rerunning resumes.</p>
 <ol class="steps">
   <li><b>Freeze the source's settings</b><code>$B freeze-live</code> records each bank's config and knowledge pages (read-only).</li>
-  <li><b>Replay twice</b>Each run gets its own Docker volume and replays every document in date order: retain, consolidate, refresh pages, answer questions, with a snapshot after each stage.<span class="tag long">hours</span>
+  <li><b>Replay twice</b>Each run gets its own Docker volume and replays every document in date order across the pipeline stages (retain, consolidation, refresh, reflect — plus isolated zero-LLM recall via archived snapshots), archiving <code>/llm-requests</code> traces and a snapshot after each stage.<span class="tag long">hours</span>
 <pre><code>./replay.sh run1 big-bank small-a,small-b   # lanes run in parallel
 ./replay.sh run2 big-bank small-a,small-b</code></pre></li>
 </ol>
@@ -150,13 +150,13 @@ export GEMINI_API_KEY=...</code></pre></li>
 <ol class="steps">
   <li><b>Write a challenger</b>
 <pre><code>cat &gt; challengers/my-model.conf &lt;&lt;'EOF'
-MODE=reflect                          # or: all (full replay of every stage, hours)
+MODE=reflect                          # or: recall (zero-LLM embedder/reranker IR) | all (end-to-end replay, hours)
 MODEL=vendor/model-id
 PROVIDER=openrouter                   # any Hindsight provider
 BASE_URL=https://openrouter.ai/api/v1 # required unless PROVIDER=openai-codex
 API_KEY_VAR=OPENROUTER_API_KEY        # the variable's name, never the key
 EOF</code></pre></li>
-  <li><b>Run it</b><code>./challenge.sh my-model</code>. It copies the baseline's banks into the challenger's own volume, answers every question, scores the answers and compares them with the baseline. If some answers fail, run it again: only the failed ones are retried.</li>
+  <li><b>Run it</b><code>./challenge.sh my-model</code> (or prefix <code>SCREEN=1 SCREEN_PAID_CAP=&lt;usd&gt;</code> to run <code>screen-v1</code> early stopping first). It copies the baseline's banks into the challenger's own volume, answers every question, scores the answers (via <code>stage-labels-v2</code>; <code>stage-labels-v3</code> Jev cascade available via <code>pilot-v3</code>) and compares them with the baseline. If some answers fail, run it again: only the failed ones are retried.</li>
 </ol>
 <div class="note warn">Pay-per-token providers cost real money: a gpt-6.1-sol-class model costs about $0.25 per answer, so about $60 a run; small models can cost under $2. Estimate before you run.</div>
 
@@ -165,7 +165,7 @@ EOF</code></pre></li>
 <div class="tbl"><table>
 <thead><tr><th>Column</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td>baseline / challenger</td><td>Mean per unit, paired over the same questions, facts or pages.</td></tr>
+<tr><td>baseline / challenger</td><td>Mean per unit, paired over the same questions, facts or pages. When <code>/llm-requests</code> traces and prices (<code>.conf</code> or <code>$MEMDRIFT_HOME/prices.toml</code>) are present, <code>compare.md</code> also shows per-stage USD, Δ USD, quality-per-dollar, and retrieval-vs-reasoning attribution.</td></tr>
 <tr><td>diff</td><td>Challenger minus baseline.</td></tr>
 <tr><td>p (Holm)</td><td>Paired permutation test, corrected for testing many measures at once.</td></tr>
 <tr><td>noise-floor detectable</td><td>The smallest difference this benchmark can see for that measure.</td></tr>

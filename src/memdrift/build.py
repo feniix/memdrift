@@ -37,6 +37,7 @@ Baseline (phase 2), on the hindsight-bench container (replay.sh starts it):
 Rubric pilot (phase 3, paid): 6 documents, 6 questions and 3 pages of both baseline runs, labelled by
 Gemini and by Claude, then compared
   pilot             -> ../pilot-v1/sample.json, labels/, agreement.json, disagreements.md
+  pilot-v3          paid (Jev + Claude escalation): run stage-labels-v3 cascade on the pilot vs stage-labels-v2 -> ../pilot-v1/stage-labels-v3/
 Noise floor (phase 5, Claude on the subscription, no Gemini):
   score             label every unit of baseline run1 and run2 with the frozen rubric -> ../score-v1/<rubric>/labels/claude/
   noise             measures per unit and run, run1-vs-run2 differences -> ../score-v1/<rubric>/noise.{json,md}
@@ -68,12 +69,12 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import audit, budget, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, screen, stats
+from . import audit, budget, cascade, changes, corpus, labels, measures, pilot, probes, questions, reference, replay, screen, stats
 from .approvals import from_labels, to_label_items
 from .budget import Estimate, Ledger, gemini_cost
 from .cache import Cache, write_atomic
 from .hindsight import HindsightClient
-from .judges import ClaudeJudge, GeminiJudge, JudgeError
+from .judges import ClaudeJudge, GeminiJudge, JevJudge, JudgeError
 from .runner import BudgetGateError, gate
 
 MEMDRIFT_HOME = Path(os.environ.get("MEMDRIFT_HOME", Path.home() / ".local/state/memdrift")).expanduser()
@@ -141,6 +142,11 @@ class Ctx:
 
     def claude(self):
         return ClaudeJudge(Cache(self.root / "cache"), self.ledger)
+
+    def jev(self):
+        ptable = budget.load_prices(MEMDRIFT_HOME)
+        p_in = ptable.get("jev-latest", {}).get("in", budget.JEV_INPUT_USD_PER_M)
+        return JevJudge(Cache(self.root / "cache"), self.ledger, price_in=p_in)
 
 
 def _cost(tokens_in: float, tokens_out: float, model: str = "gemini-4-neon") -> float:
@@ -236,6 +242,23 @@ def estimate(ctx: Ctx, step: str) -> Estimate:
         jobs = pilot_jobs(ctx)
         tin = sum(j["chars"] / 4 + 1200 for j in jobs)
         return Estimate(len(jobs), _cost(tin, sum(OUT_TOKENS[j["stage"]] for j in jobs)), len(jobs))
+    if step == "pilot-v3":
+        I = _pilot_inputs(ctx, read_only=True)
+        n_facts, n_obs = 0, 0
+        for run in PILOT_RUNS:
+            for bank, did in I["sample"]["documents"]:
+                r_snap = I["base"] / run / "snapshots" / f"{pilot.short(bank)}-retained.zip"
+                c_snap = I["base"] / run / "snapshots" / f"{pilot.short(bank)}-consolidated.zip"
+                if r_snap.exists():
+                    n_facts += len(pilot.snapshot(r_snap)["documents"].get(did, []))
+                if c_snap.exists():
+                    n_obs += len(pilot.observations_for(pilot.snapshot(c_snap), did))
+        n_ans = len(I["sample"]["questions"]) * len(PILOT_RUNS)
+        n_jev = n_facts + n_obs + n_ans
+        ptable = budget.load_prices(MEMDRIFT_HOME)
+        p_in = ptable.get("jev-latest", {}).get("in", budget.JEV_INPUT_USD_PER_M)
+        usd = budget.jev_cost({"input_tokens": n_jev * 500}, price_in=p_in)
+        return Estimate(n_jev, max(0.01, round(usd, 4)), max(1, n_jev // 4), provider="Jev")
     raise SystemExit(f"no estimate for {step}")
 
 
@@ -862,7 +885,8 @@ def step_replay(ctx: Ctx, run: str, only: list[str], out: Path | None = None, *,
 PILOT_RUNS = ("run1", "run2")
 
 
-def _pilot_inputs(ctx: Ctx, full: bool = False, base: Path | None = None, *, screen_mode: bool = False) -> dict:
+def _pilot_inputs(ctx: Ctx, full: bool = False, base: Path | None = None, *, screen_mode: bool = False,
+                  read_only: bool = False) -> dict:
     out = ctx.root.parent / "pilot-v1"
     base = base or ctx.root.parent / "baseline-v1"
     docs = documents(ctx)
@@ -879,14 +903,15 @@ def _pilot_inputs(ctx: Ctx, full: bool = False, base: Path | None = None, *, scr
             sample = {
                 "documents": [d for d in sample["documents"] if tuple(d) in sdocs],
                 "questions": [q for q in sample["questions"] if q in sqs],
-                "pages": [],  # pages excluded from screen-v1 early stopping
+                "pages": [],  # knowledge pages excluded from screen-v1 early stopping
             }
     elif (out / "sample.json").exists():
         sample = load(out / "sample.json")
     else:
         pages = {b: load(base / "run1" / f"pages-{pilot.short(b)}.json")["pages"] for b in live}
         sample = pilot.select(docs, refs, qs, pages)
-        save(out / "sample.json", sample)
+        if not read_only:
+            save(out / "sample.json", sample)
     hist = load(ctx.root / "changes/confirmed.json")
     return {"out": out, "base": base, "histories": hist, "docs": {(d["bank"], d["id"]): d for d in docs}, "refs": refs,
             "questions": {q["id"]: q for q in qs}, "live": live, "sample": sample}
@@ -1101,6 +1126,157 @@ def step_pilot(ctx: Ctx) -> None:
     write_atomic(out / "disagreements.md", "\n".join(lines) + "\n")
     print("\n".join(lines))
     print(ctx.ledger.summary())
+
+
+def step_pilot_v3(ctx: Ctx, thresholds_path: Path | None = None) -> None:
+    """Run the `stage-labels-v3` 3-tier cascade (Code -> Jev -> real ClaudeJudge escalation) on the
+    frozen pilot sample (facts, observations.outdated, answers), persisting each item resumable
+    under `pilot-v1/stage-labels-v3/labels/`, and report agreement (kappa, PABAK, escalation rate)
+    plus PPI-calibrated estimates against `stage-labels-v2`."""
+    I = _pilot_inputs(ctx)
+    v2_claude = ctx.root.parent / "pilot-v1" / labels.RUBRIC_VERSION / "labels" / "claude"
+    if not v2_claude.is_dir():
+        raise SystemExit(f"missing stage-labels-v2 pilot labels under {v2_claude}; run `pilot` first")
+    thresholds = load(thresholds_path) if thresholds_path else None
+    out = ctx.root.parent / "pilot-v1" / cascade.RUBRIC_VERSION_V3
+    ldir = out / "labels"
+    jev, claude = ctx.jev(), ctx.claude()
+    nug = {n["id"]: n for r in I["refs"].values() for n in r["nuggets"]}
+
+    rubric = cascade.rubric_hash_v3()
+
+    def run_item(rel_key: str, item_id: str, fp: str, fn) -> dict:
+        path = ldir / f"{rel_key}.json"
+        if path.exists():
+            rec = load(path)
+            if not rec.get("missing") and rec.get("fingerprint") == fp and rec.get("rubric") == rubric:
+                return rec
+        try:
+            got = fn()
+            got["id"] = item_id
+            got["rubric"] = rubric
+            got["fingerprint"] = fp
+        except JudgeError as e:
+            print(f"  failed {rel_key}: {e}", flush=True)
+            got = {"id": item_id, "rubric": rubric, "missing": True, "error": str(e), "fingerprint": fp}
+        save(path, got)
+        return got
+
+    v2_facts, v3_facts = [], []
+    v2_obs, v3_obs = [], []
+    v2_answers, v3_answers = [], []
+    missing_v2_answers: list[str] = []
+    for run in PILOT_RUNS:
+        for f in sorted((v2_claude / run / "facts").glob("*.json")):
+            for row in load(f)["labels"]:
+                if not row.get("missing"):
+                    v2_facts.append({**row, "id": f"{run}|{row['id']}"})
+        for f in sorted((v2_claude / run / "observations").glob("*.json")):
+            for row in load(f)["labels"]:
+                if not row.get("missing"):
+                    outdated = "yes" if any(c.get("outdated") == "yes" for c in row.get("claims", [])) else "no"
+                    v2_obs.append({"id": f"{run}|{row['id']}", "outdated": outdated})
+        r_snaps, c_snaps = {}, {}
+        for bank, did in I["sample"]["documents"]:
+            if bank not in r_snaps:
+                r_snaps[bank] = pilot.snapshot(I["base"] / run / "snapshots" / f"{pilot.short(bank)}-retained.zip")
+                c_snaps[bank] = pilot.snapshot(I["base"] / run / "snapshots" / f"{pilot.short(bank)}-consolidated.zip")
+            m = _mission(I["live"][bank]["config"], I["docs"][(bank, did)].get("strategy"))
+            mission = "\n".join(x for x in (m[0], m[2]) if x)
+            for fact in r_snaps[bank]["documents"].get(did, []):
+                fid = f"{run}|{fact['id']}"
+                fp = cascade.item_fingerprint(thresholds, {"fact": fact, "mission": mission})
+                v3_facts.append(run_item(
+                    f"{run}/facts/{safe(fact['id'])}", fid, fp,
+                    lambda f_=fact, mi=mission, lbl=f"{run}/facts/{fact['id']}": cascade.label_fact_small_state(
+                        f_, mi, jev, lambda ff, _s, _i: cascade.claude_escalate_fact(ff, mi, claude, label=lbl),
+                        thresholds=thresholds, label=lbl,
+                    ),
+                ))
+            obs_list = pilot.observations_for(c_snaps[bank], did)
+            chg = pilot.changes_for(I["histories"], bank, {x for o in obs_list for x in o["documents"]} | {did})
+            for obs in obs_list:
+                oid = f"{run}|{obs['id']}"
+                fp = cascade.item_fingerprint(thresholds, {"obs": obs["text"], "changes": chg})
+                v3_obs.append(run_item(
+                    f"{run}/observations/{safe(obs['id'])}", oid, fp,
+                    lambda o_=obs, ch=chg, lbl=f"{run}/observations/{obs['id']}": cascade.label_observation_outdated(
+                        o_, ch, jev, lambda oo: cascade.claude_escalate_observation_outdated(oo, ch, claude, label=lbl),
+                        thresholds=thresholds, label=lbl,
+                    ),
+                ))
+        for qid in I["sample"]["questions"]:
+            v2_path = v2_claude / run / "answer" / f"{qid}.json"
+            if not v2_path.exists():
+                missing_v2_answers.append(f"{run}/answer/{qid}")
+                continue
+            a_v2 = load(v2_path)["labels"]
+            q = I["questions"][qid]
+            sb = pilot.short(q["bank"])
+            ans_row = next(a for a in load(I["base"] / run / f"reflect-{sb}.json")["answers"] if a["id"] == qid)
+            ns = [nug[x] for x in q.get("answer_nuggets", []) if x in nug]
+            old = [nug[x] for x in q.get("outdated", []) if x in nug]
+            aid = f"{run}/answer/{qid}"
+            v2_answers.append({**a_v2, "id": aid})
+            fp = cascade.item_fingerprint(thresholds, {
+                "q": q["question"], "qtype": q.get("type", ""), "gold": q.get("answer", ""),
+                "ans": ans_row.get("answer") or "", "nuggets": [n["text"] for n in ns],
+                "outdated": [n["text"] for n in old],
+            })
+            v3_answers.append(run_item(
+                f"{run}/answer/{safe(qid)}", aid, fp,
+                lambda q_=q, ans=ans_row.get("answer") or "", ns_=ns, old_=old, lbl=aid: cascade.label_answer_small_state(
+                    q_, ans, ns_, old_, jev,
+                    lambda qq, aa, _g, _o: cascade.claude_escalate_answer(qq, aa, ns_, old_, claude, label=lbl),
+                    thresholds=thresholds, label=lbl,
+                ),
+            ))
+
+    agr = {
+        "facts": cascade.pilot_agreement(v2_facts, v3_facts, ["standalone", "in_mission"]),
+        "observations": cascade.pilot_agreement(v2_obs, v3_obs, ["outdated"]),
+        "answer": cascade.pilot_agreement(v2_answers, v3_answers, ["grade", "outdated"]),
+    }
+
+    ppi = {
+        "status": "deferred",
+        "reason": "complete pilot is fully paired with stage-labels-v2; PPI calibration runs against disjoint unlabelled items during full scoring once pilot-v3 is approved",
+    }
+
+    save(out / "agreement.json", {
+        "rubric": rubric, "against": labels.rubric_hash(),
+        "thresholds": cascade.effective_thresholds(thresholds),
+        "missing_v2_answers": missing_v2_answers,
+        "agreement": agr, "ppi": ppi,
+    })
+    lines = [f"# Pilot v3 agreement: {rubric} vs {labels.rubric_hash()}", ""]
+    if missing_v2_answers:
+        lines += [f"- warning: missing stage-labels-v2 answer labels ({len(missing_v2_answers)}): {', '.join(missing_v2_answers[:5])}", ""]
+    for st, fs in agr.items():
+        for field, r in fs.items():
+            if r.get("n"):
+                k = "n/a" if r["kappa"] is None else f"{r['kappa']:.2f}"
+                lines.append(
+                    f"- {st}.{field}: n={r['n']}, agreement {r['agreement']:.0%}, PABAK {r['pabak']:.2f}, "
+                    f"kappa {k}, escalated {r['escalation_rate']:.0%} (of {r['n_model_graded']} model-graded)"
+                )
+    lines += ["", f"PPI: {ppi['status']} ({ppi['reason']})."]
+    write_atomic(out / "agreement.md", "\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print(ctx.ledger.summary())
+
+
+def _pilot_ppi(v2_list: list[dict], v3_list: list[dict], field: str, positive: str) -> dict:
+    """Compute PPI using strictly DISJOINT gold (paired with v2) and unlabelled (v3-only) sets.
+    Reports unavailable when fewer than 2 paired or 2 disjoint unlabelled items exist."""
+    v2_map = {x["id"]: float(x.get(field) == positive) for x in v2_list if not x.get("missing")}
+    v3_valid = [x for x in v3_list if not x.get("missing")]
+    paired = [(v2_map[x["id"]], float(x.get(field) == positive)) for x in v3_valid if x["id"] in v2_map]
+    unlabelled = [float(x.get(field) == positive) for x in v3_valid if x["id"] not in v2_map]
+    if len(paired) < 2 or len(unlabelled) < 2:
+        return {"status": "unavailable", "reason": "insufficient disjoint unlabelled items",
+                "n_gold": len(paired), "n_unlabelled": len(unlabelled)}
+    return {"status": "ok", **cascade.ppi_calibrate([g for g, _ in paired], [s for _, s in paired], unlabelled)}
 
 
 SPOT_LABELS = [("facts", "support", 5), ("facts", "missed_change", 3), ("facts", "in_mission", 3), ("facts", "matches", 4),
@@ -1676,7 +1852,7 @@ def step_recall_only(ctx: Ctx, name: str | None, base: str, *, budget: str = "mi
 
 # --------------------------------------------------------------------------------------- main
 
-PAID = {"pilot": step_pilot, "propose": step_propose, "reference": step_reference, "questions": step_questions, "probes": step_probes}
+PAID = {"pilot": step_pilot, "pilot-v3": step_pilot_v3, "propose": step_propose, "reference": step_reference, "questions": step_questions, "probes": step_probes}
 
 
 def main(argv=None) -> None:
@@ -1698,6 +1874,7 @@ def main(argv=None) -> None:
     ap.add_argument("--challenger", default="", help="replay / reflect-only / recall-only / score / compare / screen-check: challenger name "
                                                      "(outputs under ../challengers/NAME)")
     ap.add_argument("--mode", default="reflect", help="screen-estimate: reflect or all")
+    ap.add_argument("--thresholds", type=Path, default=None, help="pilot-v3: optional JSON file of per-label escalation thresholds")
     ap.add_argument("--banks", default="", help="replay only: comma-separated bank short names (default all)")
     a = ap.parse_args(argv)
     a.root.mkdir(parents=True, exist_ok=True)
@@ -1712,7 +1889,10 @@ def main(argv=None) -> None:
             gate(est, a.cap)
         except BudgetGateError as e:
             sys.exit(str(e))
-        PAID[s](ctx)
+        if s == "pilot-v3":
+            step_pilot_v3(ctx, thresholds_path=a.thresholds)
+        else:
+            PAID[s](ctx)
     elif s == "select":
         step_select(ctx)
     elif s == "mine":
