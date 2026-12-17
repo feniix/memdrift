@@ -843,6 +843,23 @@ def step_screen_estimate(ctx: Ctx, mode: str, *, challenger: str = "", cap: floa
         raise SystemExit(f"screen-estimate: estimated ${est['usd']:.2f} exceeds approved cap ${cap:.2f}")
 
 
+SUBSCRIPTION_PROVIDERS = {"openai-codex"}  # billed by subscription, not per token (matches challenge.sh)
+
+
+def baseline_is_subscription(home: Path) -> bool:
+    """True when every LLM provider in `$MEMDRIFT_HOME/base.env` is subscription-billed, so a baseline
+    replay has no per-token spend to estimate or cap. A missing base.env or any other provider is metered."""
+    env = home / "base.env"
+    if not env.exists():
+        return False
+    providers = set()
+    for line in env.read_text().splitlines():
+        k, sep, v = line.strip().removeprefix("export ").partition("=")
+        if sep and k.startswith("HINDSIGHT_API_") and k.endswith("LLM_PROVIDER"):
+            providers.add(v.split("#")[0].strip().strip("'\""))
+    return bool(providers) and providers <= SUBSCRIPTION_PROVIDERS
+
+
 def step_replay(ctx: Ctx, run: str, only: list[str], out: Path | None = None, *, screen_mode: bool = False) -> None:
     """Replay the corpus into fresh bench banks (DESIGN.md §9): retain in date order, snapshot,
     consolidate, snapshot, pages, reflect; then the probes on copies of the consolidated banks."""
@@ -1923,7 +1940,10 @@ def main(argv=None) -> None:
         step_freeze_live(ctx)
     elif s == "replay":
         if a.screen and not a.challenger and a.allow_baseline_screen:
-            step_screen_estimate(ctx, "all", cap=a.cap)
+            if baseline_is_subscription(MEMDRIFT_HOME):
+                print("baseline providers are subscription-billed (openai-codex): no per-token estimate or cap needed")
+            else:
+                step_screen_estimate(ctx, "all", cap=a.cap)
         out = _source(ctx, a.challenger or None, screen_mode=a.screen, allow_baseline_screen=a.allow_baseline_screen)[0] if (a.challenger or a.screen) else None
         step_replay(ctx, a.run, [x for x in a.banks.split(",") if x], out, screen_mode=a.screen)
     elif s == "reflect-only":

@@ -163,7 +163,7 @@ else
     if [ ! -d "$D/score/baseline-v1/screen-v1/${RUNS[0]}" ] \
        || ! compgen -G "$D/score/score-v1/screen-v1/*/labels/claude/${RUNS[0]}/facts/*.json" >/dev/null; then
       echo "MODE=all SCREEN=1 requires a scored subset baseline under $D/score/baseline-v1/screen-v1/${RUNS[0]} (and score-v1/screen-v1/) before running paid replay."
-      echo "Creating it is a paid run; run after maintainer approval with --screen --allow-baseline-screen --cap <usd>."
+      echo "Create it after maintainer approval: uv run python -u -m memdrift.build replay --run ${RUNS[0]} --screen --allow-baseline-screen (add --cap <usd> unless base.env is openai-codex only), then score --screen --allow-baseline-screen."
       exit 1
     fi
     start "hindsight-chal-$NAME-screen-v1-db"
