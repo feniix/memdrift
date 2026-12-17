@@ -186,3 +186,40 @@ def test_screen_includes_reflect_outdated_claims_without_changing_compare_family
     chal = {("run2", "answer", "outdated_claims"): {f"q{i}": 0.20 for i in range(n)}}
     res = evaluate_screen(base, chal)
     assert res["decision"] == "reject" and res["measures"]["answer.outdated_claims"]["rejected"] is True
+
+
+def _baseline_screen_replay(tmp_path, monkeypatch, base_env: str):
+    """Run `build replay --screen --allow-baseline-screen` with `step_replay` stubbed; return its calls."""
+    from memdrift import build
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "base.env").write_text(base_env)
+    monkeypatch.setattr(build, "MEMDRIFT_HOME", home)
+    calls = []
+    monkeypatch.setattr(build, "step_replay", lambda ctx, run, only, out, *, screen_mode=False: calls.append((run, out, screen_mode)))
+    build.main(["replay", "--run", "run1", "--screen", "--allow-baseline-screen", "--root", str(tmp_path / "corpus-v1")])
+    return calls
+
+
+def test_baseline_screen_replay_on_codex_subscription_needs_no_price_or_cap(tmp_path, monkeypatch):
+    # Codex is billed by subscription, not per token: like challenge.sh, no price/cap gate applies.
+    calls = _baseline_screen_replay(tmp_path, monkeypatch, "HINDSIGHT_API_LLM_PROVIDER=openai-codex\nHINDSIGHT_API_LLM_MODEL=gpt-6.1-sol\n")
+    assert calls == [("run1", tmp_path / "baseline-v1" / SCREEN_VERSION, True)]
+
+
+@pytest.mark.parametrize("base_env", [
+    "",  # no base.env provider: treated as metered
+    "HINDSIGHT_API_LLM_PROVIDER=openrouter\n",
+    # One metered role among subscription roles still costs money per token.
+    "HINDSIGHT_API_LLM_PROVIDER=openai-codex\nHINDSIGHT_API_RETAIN_LLM_PROVIDER=openrouter\n",
+])
+def test_baseline_screen_replay_on_metered_providers_keeps_the_price_and_cap_gate(tmp_path, monkeypatch, base_env):
+    from memdrift import build
+
+    def gated(ctx, mode, *, challenger="", cap=None):
+        raise SystemExit("gated")
+
+    monkeypatch.setattr(build, "step_screen_estimate", gated)
+    with pytest.raises(SystemExit, match="gated"):
+        _baseline_screen_replay(tmp_path, monkeypatch, base_env)
